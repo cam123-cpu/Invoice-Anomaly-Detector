@@ -22,7 +22,8 @@ sorts every invoice into Ready to pay, Review first, On hold and Do not pay.
 |---|---|---|
 | `duplicate` | 0.80 | Same vendor + amount + date as an earlier invoice |
 | `bank_account_change` | 0.80 | Established vendor, first payment to a new bank account |
-| `shared_bank_account` | 0.70 | One bank account paid to several vendors |
+| `confusable_vendor_name` | 0.75 | A vendor name that looks the same as an existing vendor's but is written with other characters (Cyrillic or Greek letters, accents, a zero for an O): possible impersonation. Never fades below half its weight |
+| `shared_bank_account` | 0.70 | One bank account paid to several vendors (punctuation in the account number is ignored: `GB33-BUKB-...` is `GB33BUKB...`) |
 | `duplicate_number` | 0.70 | The vendor's invoice number seen before in another spelling (`INV-1001` / `INV1001`), with a new date or amount |
 | `amount_outlier` | 0.55–0.75 | Far above the vendor's own history (robust z-score on log amounts) |
 | `totals_mismatch` | 0.45 | The invoice's own line items, subtotal, tax and total don't agree (invoices read from documents) |
@@ -33,9 +34,11 @@ sorts every invoice into Ready to pay, Review first, On hold and Do not pay.
 | `future_date` | 0.40 | Dated more than 7 days after today |
 | `sequential_numbers` | 0.30 | The vendor's invoices to you are numbered with no gaps: you may be its only customer (a shell company sign). A company-wide internal numbering is recognised and ignored |
 | `split_invoice` | 0.50 | Several invoices in a few days, each under the approval threshold, together over it |
-| `near_duplicate` | 0.50 | Same vendor + amount a few days apart |
+| `near_duplicate` | 0.50 | Same vendor + amount a few days apart, or almost the same amount (within 1%, at most 1.00 apart) on the same day or under a lightly edited invoice number |
+| `mixed_script_name` | 0.50 | A word in the vendor name mixes alphabets (Latin and Cyrillic letters in one word): real names don't |
 | `similar_vendor_name` | 0.50 | Vendor name almost identical to another vendor's |
 | `new_vendor_large` | 0.40 | Large invoice from a vendor with almost no history |
+| `invalid_bank_account` | 0.45 | An IBAN whose check digits or length are wrong: a typo, or a made-up account. Stored as entered and flagged, never refused |
 | `ml_outlier` | 0.35 | Isolation Forest over amount, vendor deviation, timing and vendor history |
 | `below_threshold` | 0.20 | Just under the approval threshold |
 | `round_amount` | 0.15 | Round figures such as 4,000.00 |

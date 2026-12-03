@@ -1105,11 +1105,14 @@ magic numbers scattered through the code, and the approval threshold is overridd
 |---|---|---|---|
 | `duplicate` | Same vendor (case and spacing ignored) + amount to the cent + date as an earlier invoice | Hash map keyed by `(vendor key, cents, date)`; one pass after sorting by date | 0.80 |
 | `bank_account_change` | Established vendor (3+ invoices) paid to an account it has never used | Per-vendor `Counter` of blind indexes, walked in date order | 0.80 |
+| `confusable_vendor_name` | Two spellings with one look-alike skeleton (UTS #39 idea): "Acme Corp" in Cyrillic letters next to the Latin one. The spelling with the most invoices is the real one; the others are flagged | `textnorm.skeleton()` maps look-alike letters to Latin; group by skeleton, then by spelling | 0.75 |
 | `shared_bank_account` | One account used by two or more vendors; flags the minority vendor | Nested `defaultdict`: account → vendor → invoices | 0.70 |
 | `amount_outlier` | Far above this vendor's history | Robust z-score on log amounts (below) | 0.55, or 0.75 if extreme |
 | `split_invoice` | 2+ invoices within 3 days, each under the approval limit, together over it | Sliding window with two pointers over date-sorted invoices | 0.50 |
-| `near_duplicate` | Same vendor + amount, 1–10 days apart | Group by `(vendor, amount)`, compare neighbours with `zip(group, group[1:])` | 0.50 |
-| `similar_vendor_name` | Names ≥ 85% similar, e.g. "Acme Supplies" / "Acme Suppiles" | `difflib.SequenceMatcher` similarity ratio on normalized names, all pairs | 0.50 |
+| `near_duplicate` | Same vendor + amount, 1–10 days apart; or within 1% (at most 1.00) on the same day, or within the window under a lightly edited number (`AC-105` / `AC-105A`) | Group by `(vendor, amount)`, compare neighbours with `zip(group, group[1:])`; the close-amount pass compares each invoice with the vendor's last 200, with a total work budget | 0.50 |
+| `similar_vendor_name` | Names ≥ 85% similar, e.g. "Acme Supplies" / "Acme Suppiles" | `difflib.SequenceMatcher` similarity ratio on skeletons (look-alike letters already folded); names with nothing left to compare are skipped | 0.50 |
+| `mixed_script_name` | A word mixes Latin, Cyrillic, Greek or Armenian letters | Unicode character names | 0.50 |
+| `invalid_bank_account` | IBAN with wrong mod-97 check digits or wrong length for its country | Computed when the invoice is stored (`db.bank_account_problem`), kept beside the encrypted account | 0.45 |
 | `new_vendor_large` | Vendor with ≤ 2 invoices billing over 5× the overall median | Grouping + median | 0.40 |
 | `ml_outlier` | Unusual combination of features | Isolation Forest (below) | 0.35 |
 | `below_threshold` | Within 5% under the approval limit | Simple range check | 0.20 |
@@ -1118,6 +1121,11 @@ magic numbers scattered through the code, and the approval threshold is overridd
 
 Why a monthly subscription doesn't trigger `near_duplicate`: the same amount from the same vendor
 30 days apart is outside the 10-day window. A test checks exactly this.
+
+Vendor names are cleaned when they come in (`textnorm.clean_text`: NFKC, invisible format
+characters removed), so `Acme Corp` with a zero-width space or in fullwidth letters is simply
+`Acme Corp`. Every rule that groups by vendor uses the look-alike skeleton, so a name written
+with Cyrillic letters still meets the bank-account and duplicate checks of the vendor it imitates.
 
 ### 7.3 Robust statistics for unusual amounts
 
