@@ -151,6 +151,8 @@ ADDED_COLUMNS = [
     ("reviews", "deciding_rule", "TEXT"),
     ("reviews", "approved_by", "TEXT"),
     ("reviews", "approved_at", "TEXT"),
+    ("invoices", "bank_check", "TEXT"),   # what is wrong with the account as written (a bad IBAN), if anything
+    ("orgs", "sso_domains", "TEXT"),      # email domains allowed to sign in with SSO (set by the operator)
 ]
 
 # Usernames are unique whatever their capitals: sign-in matches them that way, so "Alice" and

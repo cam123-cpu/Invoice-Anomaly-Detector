@@ -162,6 +162,22 @@ def _load(db: Database, org_id: str, rows) -> tuple[int, int]:
     return added, skipped
 
 
+def _set_sso_domains(company: str, domains: str) -> int:
+    """Only people whose email is at one of these domains may sign in to this company with
+    single sign-on. Empty: any address that matches an account (the default)."""
+    with _db() as db:
+        org_id = _org(db, company)
+        if org_id is None:
+            return 1
+        try:
+            stored = db.set_sso_domains(org_id, domains)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            return 1
+    print(f"{company}: single sign-on allowed for " + (", ".join(stored) if stored else "any email domain"))
+    return 0
+
+
 def _import(company: str, path: str) -> int:
     try:
         with open(path, "rb") as f:

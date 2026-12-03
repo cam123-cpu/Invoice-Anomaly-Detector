@@ -11,6 +11,7 @@ Use a connection pool (e.g. psycopg_pool) when you need more throughput.
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -265,14 +266,26 @@ class Database:
     # ----- company settings -----
     def get_org(self, org_id: str) -> dict:
         with self._tx(org_id) as run:
-            rows = run("SELECT id, name, approval_threshold, require_2fa, ai_extraction FROM orgs WHERE id = ?",
-                       (org_id,))
+            rows = run("SELECT id, name, approval_threshold, require_2fa, ai_extraction, sso_domains FROM orgs "
+                       "WHERE id = ?", (org_id,))
         if not rows:
             raise KeyError(org_id)
         org = rows[0]
         org["require_2fa"] = bool(org["require_2fa"])
         org["ai_extraction"] = bool(org["ai_extraction"])
+        org["sso_domains"] = [d for d in (org["sso_domains"] or "").split(",") if d]
         return org
+
+    def set_sso_domains(self, org_id: str, domains: str) -> list[str]:
+        """Operator only (CLI, owner connection): the email domains whose people may sign in
+        to this company with single sign-on. Empty allows any domain, as before."""
+        cleaned = sorted({d.strip().lower().lstrip("@") for d in domains.split(",") if d.strip()})
+        for d in cleaned:
+            if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d):
+                raise ValueError(f"'{d}' is not an email domain (for example acme.com)")
+        with self._tx(org_id) as run:
+            run("UPDATE orgs SET sso_domains = ? WHERE id = ?", (",".join(cleaned) or None, org_id))
+        return cleaned
 
     def set_org_settings(self, org_id: str, approval_threshold: float | None = None,
                          require_2fa: bool | None = None, ai_extraction: bool | None = None) -> None:
