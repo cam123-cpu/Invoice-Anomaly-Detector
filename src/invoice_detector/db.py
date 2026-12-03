@@ -641,14 +641,30 @@ class Database:
 
     # ----- flags -----
     def save_flags(self, org_id: str, anomalies: list[Anomaly]) -> None:
+        """Make the stored flags exactly `anomalies` (the first one per invoice and rule).
+
+        Only the differences are written: a detection run over a large ledger usually finds
+        what the last one found, and rewriting every flag held the database (and so every
+        other company's requests) for seconds. A changed severity or detail is deleted and
+        inserted again, because the app role may not update flags."""
+        wanted: dict[tuple[str, str], tuple[str, str]] = {}
+        for a in anomalies:
+            wanted.setdefault((a.invoice_id, a.rule), (a.severity, a.detail))
+        mark = (lambda q: q.replace("?", "%s")) if self.is_postgres else (lambda q: q)
         with self._tx(org_id) as run:
             if self.is_postgres:   # two servers detecting for the same company: one after the other
                 run("SELECT pg_advisory_xact_lock(hashtext(?))", ("flags:" + org_id,))
-            run("DELETE FROM anomalies WHERE org_id = ?", (org_id,))
-            for a in anomalies:
-                run("INSERT INTO anomalies (org_id, invoice_id, rule, severity, detail) "
-                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    (org_id, a.invoice_id, a.rule, a.severity, a.detail))
+            current = {(r["invoice_id"], r["rule"]): (r["severity"], r["detail"]) for r in
+                       run("SELECT invoice_id, rule, severity, detail FROM anomalies WHERE org_id = ?", (org_id,))}
+            stale = [(org_id, inv, rule) for (inv, rule), value in current.items() if wanted.get((inv, rule)) != value]
+            fresh = [(org_id, inv, rule, sev, detail) for (inv, rule), (sev, detail) in wanted.items()
+                     if current.get((inv, rule)) != (sev, detail)]
+            cur = self.conn.cursor()
+            if stale:
+                cur.executemany(mark("DELETE FROM anomalies WHERE org_id = ? AND invoice_id = ? AND rule = ?"), stale)
+            if fresh:
+                cur.executemany(mark("INSERT INTO anomalies (org_id, invoice_id, rule, severity, detail) "
+                                     "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"), fresh)
 
     def list_anomalies(self, org_id: str, limit: int | None = 200) -> list[dict]:
         """Flags for this company, highest severity first.

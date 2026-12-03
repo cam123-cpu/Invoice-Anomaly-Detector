@@ -228,6 +228,30 @@ class BankAccountIndexTests(DbTestCase):
         self.assertEqual(rows["I1"].bank_idx, old_vault.blind_index("GB33BUKB20201555555555"))
         self.assertIsNotNone(rows["I2"].bank_issue)
         self.assertEqual(self.admin.reindex_bank_accounts(), 0)   # idempotent
+
+
+class SaveFlagsTests(DbTestCase):
+    """Audit LOW-6: every detection run rewrote every flag while holding the database."""
+
+    def test_only_the_differences_are_written(self):
+        for i in range(4):
+            self.app.add_invoice(self.a, f"I{i}", "Acme", 100.0, "2026-01-05", None, "tester")
+        first = [Anomaly("I0", "duplicate", "high", "d"), Anomaly("I1", "round_amount", "low", "r"),
+                 Anomaly("I2", "weekend_invoice", "low", "w"), Anomaly("I2", "weekend_invoice", "low", "dup row")]
+        self.app.save_flags(self.a, first)
+        stored = lambda: sorted((a["invoice_id"], a["rule"], a["detail"]) for a in self.app.list_anomalies(self.a, None))  # noqa: E731
+        self.assertEqual(stored(), [("I0", "duplicate", "d"), ("I1", "round_amount", "r"), ("I2", "weekend_invoice", "w")])
+        if not self.app.is_postgres:
+            before = self.app.conn.total_changes
+            self.app.save_flags(self.a, first)
+            self.assertEqual(self.app.conn.total_changes, before)   # nothing changed, nothing written
+        second = [Anomaly("I0", "duplicate", "high", "d"), Anomaly("I2", "weekend_invoice", "low", "w2"),
+                  Anomaly("I3", "split_invoice", "medium", "s")]
+        self.app.save_flags(self.a, second)
+        self.assertEqual(stored(), [("I0", "duplicate", "d"), ("I2", "weekend_invoice", "w2"), ("I3", "split_invoice", "s")])
+        self.assertEqual(self.app.list_anomalies(self.b, None), [])
+
+
 class UpgradeTests(unittest.TestCase):
     def test_database_from_the_previous_version_is_upgraded(self):
         import os
