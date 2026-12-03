@@ -204,3 +204,54 @@ class CreditNoteImportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkbookSizeTests(unittest.TestCase):
+    """Audit MEDIUM-1: a small workbook whose second sheet held millions of one-cell rows
+    passed the reader (it stops at 50,020 rows a sheet) and was then opened in full."""
+
+    @staticmethod
+    def bomb(rows: int) -> bytes:
+        import zipfile
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        sheet1 = (f'<worksheet {ns}><sheetData>'
+                  + "".join(f'<row r="{r + 1}">' + "".join(f'<c t="inlineStr"><is><t>{v}</t></is></c>' for v in vals)
+                            + "</row>" for r, vals in enumerate([["Invoice number", "Vendor", "Amount", "Invoice date"],
+                                                                 ["BX-1", "Bomb Vendor", "100", "2026-01-05"]]))
+                  + "</sheetData></worksheet>")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml",
+                       '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                       '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                       '<Default Extension="xml" ContentType="application/xml"/>'
+                       '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                       '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                       '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+            z.writestr("_rels/.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                       f'<Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+            z.writestr("xl/workbook.xml", f'<workbook {ns} xmlns:r="{rel}"><sheets><sheet name="Invoices" sheetId="1" r:id="rId1"/>'
+                       '<sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                       f'<Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
+                       f'<Relationship Id="rId2" Type="{rel}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml", sheet1)
+            z.writestr("xl/worksheets/sheet2.xml", f"<worksheet {ns}><sheetData>" + "<row><c><v>1</v></c></row>" * rows
+                       + "</sheetData></worksheet>")
+        return buf.getvalue()
+
+    def test_rows_on_every_sheet_count(self):
+        from invoice_detector import importer
+        self.assertEqual(len(read_table("ok.xlsx", self.bomb(1000)).rows), 1)
+        with self.assertRaisesRegex(FileProblem, "across its sheets"):
+            read_table("bomb.xlsx", self.bomb(importer.MAX_WORKBOOK_ROWS + 10))
+
+    def test_counting_is_exact_across_chunks(self):
+        import zipfile
+
+        from invoice_detector.importer import _count_cells
+        data = self.bomb(120_000)        # about 3 MB of sheet XML: several 1 MB chunks
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            rows, cells = _count_cells(data, z.infolist())
+        self.assertEqual((rows, cells), (120_002, 120_008))

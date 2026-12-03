@@ -9,6 +9,7 @@ import binascii
 import logging
 import os
 import re
+import time
 from dataclasses import replace
 from urllib.parse import quote
 from datetime import date as Date
@@ -35,7 +36,7 @@ from .doc_samples import sample_docs, sample_zip
 from .intake import DocumentIntake, IntakeError
 from .accounts import AccountError, Accounts
 from .mailer import from_settings as mailer_from_settings
-from .isolation import run_isolated
+from .isolation import deadline_after, run_isolated
 from .security import RateLimitError, TokenSigner, password_problem
 from .textnorm import clean_text
 
@@ -326,8 +327,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return result
 
     # Heavy or paid work, capped per company so one account can't monopolise the server.
-    extract_limiter = db.limiter("extract", max_attempts=300, window=600, lockout=600)   # documents per 10 minutes
+    extract_limiter = db.limiter("extract", max_attempts=300, window=600, lockout=600)   # files read per 10 minutes
     explain_limiter = db.limiter("explain", max_attempts=30, window=3600, lockout=3600)  # AI summaries per hour
+    export_limiter = db.limiter("export", max_attempts=30, window=600, lockout=600)      # annotated workbooks per 10 min
 
     def spend(limiter, org: str, what: str) -> None:
         try:
@@ -358,20 +360,27 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return {"invoices_checked": len(invoices), "invoices_flagged": flagged,
                 "anomalies": len(found)}
 
-    def read_upload(body: FileIn):
+    def deadline_of(request: Request) -> float:
+        """Reading uploads gets one time budget per request, counted from its arrival."""
+        return deadline_after(start=getattr(request.state, "started", None))
+
+    def read_upload(body: FileIn, user: dict, request: Request):
         try:
             data = base64.b64decode(body.content_base64, validate=True)
         except (binascii.Error, ValueError):
             raise HTTPException(422, "The file could not be read. Try uploading it again.") from None
+        spend(extract_limiter, user["org"], "reading files")
         try:
             if settings.isolate_documents:   # parse the upload in a throwaway, time-limited process
-                return run_isolated("invoice_detector.importer:read_table", body.filename, data, body.sheet)
+                return run_isolated("invoice_detector.importer:read_table", body.filename, data, body.sheet,
+                                    deadline=deadline_of(request))
             return read_table(body.filename, data, body.sheet)
         except FileProblem as exc:
             raise HTTPException(422, str(exc)) from None
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
+        request.state.started = time.monotonic()
         if settings.force_https and request.url.scheme == "http" and not request.url.path.startswith("/health"):
             # Behind a proxy that ends TLS, uvicorn --proxy-headers sets the scheme from
             # X-Forwarded-Proto, so only real plain-HTTP requests are redirected.
@@ -665,11 +674,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return {i["invoice_id"]: i for i in items}
 
     @app.post("/export/annotated")
-    def export_annotated(body: MappedFileIn, user: dict = Depends(current_user)) -> Response:
+    def export_annotated(body: MappedFileIn, request: Request, user: dict = Depends(current_user)) -> Response:
         """Your own workbook back, with each row's risk, review status and reasons added in new
         columns, risky rows highlighted, and a ranked 'Flagged invoices' sheet. Invoices are
         matched by invoice number; import the file first so they have been checked."""
-        table = read_upload(body)
+        spend(export_limiter, user["org"], "annotated workbooks")
+        table = read_upload(body, user, request)
         try:
             result = convert(table, {f: body.mapping.get(f) for f in FIELDS}, body.date_order)
         except FileProblem as exc:
@@ -678,9 +688,18 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         stored = db.get_invoices(org, list(result.lines))
         lines = {i: line for i, line in result.lines.items() if i in stored}
         queue = queue_items(org, set(lines))
+        args = (body.filename, base64.b64decode(body.content_base64), table, lines, result.errors, queue,
+                db.get_org(org)["name"])
         try:
-            data, name, media = annotate(body.filename, base64.b64decode(body.content_base64), table, lines,
-                                         result.errors, queue, db.get_org(org)["name"])
+            # Writing the workbook back opens all of it, so it runs where reading does: in a
+            # throwaway, time-limited process, inside this request's time budget.
+            if settings.isolate_documents:
+                data, name, media = run_isolated("invoice_detector.excel_out:annotate", *args,
+                                                 deadline=deadline_of(request))
+            else:
+                data, name, media = annotate(*args)
+        except FileProblem as exc:
+            raise HTTPException(422, str(exc)) from None
         except Exception:
             raise HTTPException(422, "This workbook could not be rewritten. Try saving it as .xlsx "
                                      "or .csv and uploading it again.") from None
@@ -740,9 +759,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return rows
 
     @app.post("/import/preview")
-    def import_preview(body: FileIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
+    def import_preview(body: FileIn, request: Request, user: dict = Depends(require("admin", "accountant"))) -> dict:
         """Read an uploaded Excel or CSV file and suggest which column is which."""
-        result = preview(read_upload(body))
+        result = preview(read_upload(body, user, request))
         # A single invoice form (not a list) has no invoice-number or amount column and few
         # rows: point the person to document reading instead of a confusing column match.
         missing = [f for f in ("id", "amount", "vendor") if not result["mapping"].get(f)]
@@ -757,7 +776,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(exc.status, exc.message) from None
 
     @app.post("/documents/extract")
-    def documents_extract(body: DocumentIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
+    def documents_extract(body: DocumentIn, request: Request,
+                          user: dict = Depends(require("admin", "accountant"))) -> dict:
         """Read one invoice document (PDF, Excel invoice form, or a scan/photo) and return a
         draft for a person to check. Nothing is saved."""
         try:
@@ -765,7 +785,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         except (binascii.Error, ValueError):
             raise HTTPException(422, "The file could not be read. Try uploading it again.") from None
         spend(extract_limiter, user["org"], "reading documents")
-        return intake_call(lambda: intake.extract(user, body.filename, data))
+        return intake_call(lambda: intake.extract(user, body.filename, data, deadline_of(request)))
 
     @app.post("/documents/import")
     def documents_import(body: DocumentsImportIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
@@ -779,10 +799,10 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return db.document_stats(user["org"])
 
     @app.post("/import")
-    def import_file(body: ImportIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
+    def import_file(body: ImportIn, request: Request, user: dict = Depends(require("admin", "accountant"))) -> dict:
         """Import an uploaded file using the confirmed column mapping, then (by default)
         run detection so the review queue is up to date."""
-        table = read_upload(body)
+        table = read_upload(body, user, request)
         mapping = {f: body.mapping.get(f) for f in FIELDS}
         try:
             result = convert(table, mapping, body.date_order)

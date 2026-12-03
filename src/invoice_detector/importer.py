@@ -23,8 +23,14 @@ FIELD_LABELS = {"id": "Invoice number", "vendor": "Vendor", "amount": "Amount",
                 "reference": "Credit notes: the invoice they apply to (optional)"}
 MAX_BYTES = 10 * 1024 * 1024
 MAX_ROWS = 50_000
-MAX_UNZIPPED = 200 * 1024 * 1024   # an .xlsx is a zip; refuse ones that expand to more than this
+MAX_UNZIPPED = 100 * 1024 * 1024   # an .xlsx is a zip; refuse ones that expand to more than this
 MAX_ZIP_ENTRIES = 2_000
+# Across every sheet of a workbook, not just the one read: the annotated export opens the whole
+# workbook to write it back, so a second sheet with millions of tiny rows must be refused too.
+MAX_WORKBOOK_ROWS = 250_000
+MAX_WORKBOOK_CELLS = 2_500_000
+_ROW_TAG = re.compile(rb"<(?:\w+:)?row[\s>/]")
+_CELL_TAG = re.compile(rb"<(?:\w+:)?c[\s>/]")
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _./#:-]{0,63}$")
 
 # Normalized header names (lowercase letters and digits only) for each field.
@@ -133,6 +139,44 @@ def _check_xlsx(data: bytes) -> None:
         raise FileProblem("This Excel file is too large to read safely. Split it into smaller files.")
     if not any(e.filename == "xl/workbook.xml" for e in entries):
         raise FileProblem("This file is named .xlsx but isn't an Excel workbook.")
+    rows, cells = _count_cells(data, entries)
+    if rows > MAX_WORKBOOK_ROWS or cells > MAX_WORKBOOK_CELLS:
+        raise FileProblem(f"This workbook has more than {MAX_WORKBOOK_ROWS:,} rows or {MAX_WORKBOOK_CELLS:,} cells "
+                          "across its sheets, too many to read safely. Copy the invoice table into a new "
+                          "workbook (or save it as .csv) and upload that.")
+
+
+def _count_cells(data: bytes, entries) -> tuple[int, int]:
+    """Rows and cells in every XML part of the workbook, counted by streaming the zip:
+    nothing is parsed or kept, so a file built to exhaust memory can't. Counts every part,
+    not only xl/worksheets/, because a workbook may keep its sheets anywhere."""
+    import zipfile
+    import zlib
+    rows = cells = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for entry in entries:
+            if not entry.filename.endswith(".xml"):
+                continue
+            carry = b""
+            try:
+                with z.open(entry) as f:
+                    while chunk := f.read(1 << 20):
+                        buf = carry + chunk
+                        # Count up to the last "<": a tag cut in two by the chunk boundary is
+                        # counted next time, whole.
+                        cut = buf.rfind(b"<")
+                        if cut < 0 or len(buf) - cut > 64:
+                            cut = len(buf)
+                        rows += len(_ROW_TAG.findall(buf, 0, cut))
+                        cells += len(_CELL_TAG.findall(buf, 0, cut))
+                        carry = buf[cut:]
+                        if rows > MAX_WORKBOOK_ROWS or cells > MAX_WORKBOOK_CELLS:
+                            return rows, cells
+                rows += len(_ROW_TAG.findall(carry))
+                cells += len(_CELL_TAG.findall(carry))
+            except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, OSError):
+                raise FileProblem("This Excel file is damaged. Re-save it as .xlsx or .csv.") from None
+    return rows, cells
 
 
 def _check_text(data: bytes) -> None:

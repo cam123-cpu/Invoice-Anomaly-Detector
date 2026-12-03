@@ -51,12 +51,15 @@ class DocumentIntake:
     def ai_available(self, org: dict) -> bool:
         return bool(self.settings.anthropic_api_key) and bool(org.get("ai_extraction"))
 
-    def _read_locally(self, filename: str, data: bytes, company: str, hints: dict | None = None) -> Extraction:
+    def _read_locally(self, filename: str, data: bytes, company: str, hints: dict | None = None,
+                      deadline: float | None = None) -> Extraction:
         if self.isolate:
-            return run_isolated("invoice_detector.documents:read_document", filename, data, company, True, hints)
+            return run_isolated("invoice_detector.documents:read_document", filename, data, company, True, hints,
+                                deadline=deadline)
         return read_document(filename, data, company, True, hints)
 
-    def extract(self, user: dict, filename: str, data: bytes) -> dict:
+    def extract(self, user: dict, filename: str, data: bytes, deadline: float | None = None) -> dict:
+        """deadline (time.monotonic()) bounds the time spent reading, counted from the request."""
         org = self.db.get_org(user["org"])
         sha = hashlib.sha256(data).hexdigest()
         previous = self.db.document_by_hash(user["org"], sha)
@@ -66,7 +69,7 @@ class DocumentIntake:
                                f"by {previous['uploaded_by']}."}
         problem, local = None, None
         try:
-            local = self._read_locally(filename, data, org["name"], self.db.reading_hints(user["org"]))
+            local = self._read_locally(filename, data, org["name"], self.db.reading_hints(user["org"]), deadline)
         except FileProblem as exc:
             problem = str(exc)
 
@@ -79,7 +82,7 @@ class DocumentIntake:
                 kind = kind_of(filename, data)
                 text = None
                 if kind == "xlsx":
-                    text = (run_isolated("invoice_detector.documents:document_text", filename, data)
+                    text = (run_isolated("invoice_detector.documents:document_text", filename, data, deadline=deadline)
                             if self.isolate else document_text(filename, data))
                 kwargs = {"post": self.ai_post} if self.ai_post else {}
                 ai = extract_with_claude(kind, data, text, org["name"], self.settings.anthropic_api_key, **kwargs)

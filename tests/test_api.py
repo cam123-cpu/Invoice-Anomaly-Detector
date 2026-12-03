@@ -370,6 +370,40 @@ class ApiTests(DbTestCase):
         self.assertIn("open again", queue["D2"]["details"][-1])
 
 
+    def test_vendor_names_are_stored_the_way_they_read(self):
+        admin = self.auth("alice", PW_A)
+        hidden = self.invoice("Z1", vendor="Acme" + chr(0x200B) + " Corp" + chr(0x202E))
+        self.assertEqual(self.client.post("/invoices", json=hidden, headers=admin).status_code, 201)
+        self.assertEqual(self.client.get("/invoices", headers=admin).json()[0]["vendor"], "Acme Corp")
+        empty = self.invoice("Z2", vendor=chr(0x200B) + chr(0x2060))
+        self.assertEqual(self.client.post("/invoices", json=empty, headers=admin).status_code, 422)
+
+    def test_uploads_and_annotated_exports_are_limited(self):
+        """Audit MEDIUM-1 / LOW-4: a 443 KB workbook took 4 GB and three minutes to annotate,
+        in the web process, for any signed-in user; and uploads had no per-company limit."""
+        import test_importer
+        admin = self.auth("alice", PW_A)
+        mapping = {"id": "Invoice number", "vendor": "Vendor", "amount": "Amount", "date": "Invoice date"}
+        bomb = {"filename": "ledger.xlsx", "mapping": mapping,
+                "content_base64": base64.b64encode(test_importer.WorkbookSizeTests.bomb(300_000)).decode()}
+        r = self.client.post("/export/annotated", json=bomb, headers=self.auth("audit1", "auditor-password-123"))
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("across its sheets", r.json()["detail"])
+        csv = {"filename": "a.csv", "mapping": mapping, "content_base64": base64.b64encode(
+            b"Invoice number,Vendor,Amount,Invoice date\nE1,Acme,10,2026-01-05\n").decode()}
+        codes = [self.client.post("/export/annotated", json=csv, headers=admin).status_code for _ in range(29)]
+        self.assertEqual(set(codes), {200})       # 30 in ten minutes, the refused bomb included
+        self.assertEqual(self.client.post("/export/annotated", json=csv, headers=admin).status_code, 429)
+        self.assertEqual(self.client.post("/export/annotated", json=csv, headers=self.auth("bob", PW_B)).status_code, 200)
+        reads = self.app.limiter("extract", max_attempts=300, window=600, lockout=600)
+        for _ in range(300):
+            reads.record_failure(self.a)
+        preview = {k: v for k, v in csv.items() if k != "mapping"}
+        r = self.client.post("/import/preview", json=preview, headers=admin)
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(self.client.post("/import", json=csv, headers=admin).status_code, 429)
+
+
 @unittest.skipUnless(HAVE_API_DEPS, "fastapi/httpx not installed")
 class ControlsApiTests(DbTestCase):
     """Separation of duties, second approval and payments, through the API."""
