@@ -39,6 +39,17 @@ RULE_FIX = {
     "similar_vendor_name": ("hold",
                             "Check whether this is a look-alike of a real vendor (possible fraud) or a typo "
                             "that created a second record for the same vendor. Block or merge it."),
+    "confusable_vendor_name": ("hold",
+                               "The name is written with characters that only look like an existing vendor's "
+                               "(for example a Cyrillic 'а' for a Latin 'a'). Treat it as possible impersonation: "
+                               "confirm the invoice and the bank details with the real vendor, on a phone number "
+                               "you already had, before paying."),
+    "mixed_script_name": ("hold",
+                          "The vendor name mixes alphabets inside one word, which is how look-alike names are "
+                          "made. Check where this name came from and correct the vendor record before paying."),
+    "invalid_bank_account": ("hold",
+                             "The IBAN's check digits are wrong, so it was mistyped or altered. Get the correct "
+                             "bank details from the vendor, on a phone number you already had, before paying."),
     "new_vendor_large": ("hold",
                          "Verify the new vendor before paying: company registration, a signed order or "
                          "contract, and a known contact."),

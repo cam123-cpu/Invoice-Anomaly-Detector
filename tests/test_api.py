@@ -370,6 +370,40 @@ class ApiTests(DbTestCase):
         self.assertIn("open again", queue["D2"]["details"][-1])
 
 
+    def test_vendor_names_are_stored_the_way_they_read(self):
+        admin = self.auth("alice", PW_A)
+        hidden = self.invoice("Z1", vendor="Acme" + chr(0x200B) + " Corp" + chr(0x202E))
+        self.assertEqual(self.client.post("/invoices", json=hidden, headers=admin).status_code, 201)
+        self.assertEqual(self.client.get("/invoices", headers=admin).json()[0]["vendor"], "Acme Corp")
+        empty = self.invoice("Z2", vendor=chr(0x200B) + chr(0x2060))
+        self.assertEqual(self.client.post("/invoices", json=empty, headers=admin).status_code, 422)
+
+    def test_uploads_and_annotated_exports_are_limited(self):
+        """Audit MEDIUM-1 / LOW-4: a 443 KB workbook took 4 GB and three minutes to annotate,
+        in the web process, for any signed-in user; and uploads had no per-company limit."""
+        import test_importer
+        admin = self.auth("alice", PW_A)
+        mapping = {"id": "Invoice number", "vendor": "Vendor", "amount": "Amount", "date": "Invoice date"}
+        bomb = {"filename": "ledger.xlsx", "mapping": mapping,
+                "content_base64": base64.b64encode(test_importer.WorkbookSizeTests.bomb(300_000)).decode()}
+        r = self.client.post("/export/annotated", json=bomb, headers=self.auth("audit1", "auditor-password-123"))
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("across its sheets", r.json()["detail"])
+        csv = {"filename": "a.csv", "mapping": mapping, "content_base64": base64.b64encode(
+            b"Invoice number,Vendor,Amount,Invoice date\nE1,Acme,10,2026-01-05\n").decode()}
+        codes = [self.client.post("/export/annotated", json=csv, headers=admin).status_code for _ in range(29)]
+        self.assertEqual(set(codes), {200})       # 30 in ten minutes, the refused bomb included
+        self.assertEqual(self.client.post("/export/annotated", json=csv, headers=admin).status_code, 429)
+        self.assertEqual(self.client.post("/export/annotated", json=csv, headers=self.auth("bob", PW_B)).status_code, 200)
+        reads = self.app.limiter("extract", max_attempts=300, window=600, lockout=600)
+        for _ in range(300):
+            reads.record_failure(self.a)
+        preview = {k: v for k, v in csv.items() if k != "mapping"}
+        r = self.client.post("/import/preview", json=preview, headers=admin)
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(self.client.post("/import", json=csv, headers=admin).status_code, 429)
+
+
 @unittest.skipUnless(HAVE_API_DEPS, "fastapi/httpx not installed")
 class ControlsApiTests(DbTestCase):
     """Separation of duties, second approval and payments, through the API."""
@@ -449,6 +483,30 @@ class ControlsApiTests(DbTestCase):
         self.assertEqual(self.client.delete("/payments/SMALL", headers=self.alice).status_code, 200)
         self.assertEqual(self.client.delete("/payments/SMALL", headers=self.alice).status_code, 404)
         self.assertEqual(self.client.post("/payments", json={"invoice_ids": []}, headers=self.erin).status_code, 422)
+
+
+    def test_a_look_alike_vendor_with_new_bank_details_is_flagged_and_cannot_be_paid(self):
+        """Audit HIGH-1, end to end: an accountant entered "Acme Corp" in Cyrillic letters with a
+        new IBAN. It was not flagged, so the same person could mark it paid."""
+        history = [self.invoice(f"AC-{100 + i}", vendor="Acme Corp", amount=1200.0 + i * 10,
+                                date=f"2026-0{i + 1}-1{i}", bank_account="GB33BUKB20201555555555") for i in range(6)]
+        self.client.post("/invoices/bulk", json=history, headers=self.alice)
+        cyrillic = "".join(map(chr, (0x410, 0x441, 0x6D, 0x435, 0x20, 0x421, 0x43E, 0x72, 0x440)))
+        fake = self.invoice("AC-921", vendor=cyrillic, amount=1260.0, date="2026-07-20",
+                            bank_account="IT60X0542811101000000123456")
+        self.assertEqual(self.client.post("/invoices", json=fake, headers=self.erin).status_code, 201)
+        self.client.post("/detect", headers=self.erin)
+        item = self.queue()["AC-921"]
+        self.assertTrue({"confusable_vendor_name", "bank_account_change", "mixed_script_name"} <= set(item["rules"]))
+        self.assertEqual(item["decision"], "review")
+        self.assertEqual(self.client.post("/payments", json={"invoice_ids": ["AC-921"]}, headers=self.erin).status_code, 409)
+        self.assertEqual(self.client.post("/review/AC-921", json={"verdict": "dismissed"}, headers=self.erin).status_code, 403)
+        # A copy of the IBAN written with dashes is the same account, not a new one.
+        dashed = self.invoice("AC-922", vendor="Acme Corp", amount=1270.0, date="2026-07-21",
+                              bank_account="GB33-BUKB-2020-1555-5555-55")
+        self.client.post("/invoices", json=dashed, headers=self.alice)
+        self.client.post("/detect", headers=self.alice)
+        self.assertNotIn("bank_account_change", self.queue().get("AC-922", {}).get("rules", []))
 
 
 @unittest.skipUnless(HAVE_API_DEPS, "fastapi/httpx not installed")

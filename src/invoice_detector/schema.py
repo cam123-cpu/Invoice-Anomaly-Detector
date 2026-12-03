@@ -151,6 +151,8 @@ ADDED_COLUMNS = [
     ("reviews", "deciding_rule", "TEXT"),
     ("reviews", "approved_by", "TEXT"),
     ("reviews", "approved_at", "TEXT"),
+    ("invoices", "bank_check", "TEXT"),   # what is wrong with the account as written (a bad IBAN), if anything
+    ("orgs", "sso_domains", "TEXT"),      # email domains allowed to sign in with SSO (set by the operator)
 ]
 
 # Usernames are unique whatever their capitals: sign-in matches them that way, so "Alice" and
@@ -200,7 +202,7 @@ GRANT SELECT, INSERT, DELETE ON payments TO invoice_app;
 GRANT SELECT, INSERT ON users TO invoice_app;
 GRANT UPDATE (password_hash, totp_secret, totp_enabled, totp_last_step, recovery_codes, session_epoch, disabled)
   ON users TO invoice_app;
-GRANT SELECT, INSERT ON meta TO invoice_app;  -- holds only the encryption-key check
+GRANT SELECT, INSERT ON meta TO invoice_app;  -- holds only the encryption-key check and the bank-index version
 GRANT SELECT, INSERT ON invoices TO invoice_app;
 GRANT SELECT, INSERT, DELETE ON anomalies TO invoice_app;
 GRANT SELECT, INSERT, UPDATE ON reviews TO invoice_app;

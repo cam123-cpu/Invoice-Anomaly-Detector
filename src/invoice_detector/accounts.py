@@ -392,6 +392,15 @@ class Accounts:
             user = self.db.auth_lookup(email)
             if user is None or user["disabled"]:
                 raise SSOError(f"There's no account for {email}. Ask your company's admin to add you.")
+            # Every configured provider is trusted for every company unless the operator
+            # narrowed it (cli set-sso-domains): then only addresses at the company's own
+            # domains may come in this way.
+            allowed = self.db.get_org(user["org_id"])["sso_domains"]
+            if allowed and email.rpartition("@")[2].lower() not in allowed:
+                self.db.audit(user["org_id"], user["username"], "login_refused",
+                              f"single sign-on ({client.provider.label}) from a domain not allowed for this company")
+                raise SSOError(f"{email} can't sign in to this company with single sign-on. "
+                               "Ask your company's admin.")
             self.db.audit(user["org_id"], user["username"], "login", f"single sign-on ({client.provider.label}), from {ip}")
             return "/#/dashboard", self._token(user, user["org_id"], mfa=True)
         except SSOError as exc:

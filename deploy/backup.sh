@@ -5,6 +5,7 @@
 #   backup.sh restore FILE    restore FILE into the live database (then run "cli migrate")
 # Encryption keys are NOT in these files, by design: back up deploy/secrets/ separately.
 set -euo pipefail
+umask 077   # dumps hold every company's data: readable by this user only
 export PGPASSWORD="$(cat /run/secrets/postgres_password)"
 HOST="${PGHOST:-db}" USER_="${PGUSER:-postgres}" DB="${PGDATABASE:-invoices}"
 

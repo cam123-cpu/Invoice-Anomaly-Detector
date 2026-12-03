@@ -132,6 +132,25 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli.run(["detect", "Acme Inc"]), 2)
         self.assertIn("key", "".join(c.args[0] for c in err.write.call_args_list).lower())
 
+    def test_bank_index_migration_and_sso_domains(self):
+        self.assertEqual(cli.main(["init"]), 0)
+        self.assertEqual(cli.main(["create-org", "Acme Inc"]), 0)
+        db = self.open_db()
+        org = db.org_id_by_name("Acme Inc")
+        db.add_invoice(org, "I1", "Acme", 10.0, "2026-01-05", "GB33-BUKB-2020-1555-5555-55", "x")
+        with db._tx(org) as run:          # as written by the previous version
+            run("UPDATE invoices SET bank_idx = 'old' WHERE id = 'I1'")
+            run("DELETE FROM meta WHERE key = 'bank_index_version'")
+        self.assertEqual(cli.main(["migrate"]), 0)
+        self.assertTrue(db.bank_index_current())
+        self.assertEqual(db.detection_inputs(org)[0].bank_idx, db.vault(org).blind_index("GB33BUKB20201555555555"))
+        self.assertEqual(cli.main(["reindex-bank-accounts"]), 0)
+        self.assertEqual(cli.main(["set-sso-domains", "Acme Inc", "acme.example"]), 0)
+        self.assertEqual(db.get_org(org)["sso_domains"], ["acme.example"])
+        self.assertEqual(cli.main(["set-sso-domains", "Acme Inc", "nope"]), 1)
+        self.assertEqual(cli.main(["set-sso-domains", "Acme Inc"]), 0)
+        self.assertEqual(db.get_org(org)["sso_domains"], [])
+
     def test_unknown_command_prints_help(self):
         self.assertEqual(cli.main(["nope"]), 1)
         self.assertEqual(cli.main(["seed"]), 1)  # missing company

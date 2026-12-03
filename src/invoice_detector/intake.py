@@ -27,6 +27,7 @@ from .documents import (LABEL_NAMES, REQUIRED, Extraction, canonical_vendor, doc
 from .importer import ID_PATTERN, FileProblem
 from .isolation import run_isolated
 from .security import AuthError, RateLimitError, TokenSigner
+from .textnorm import clean_text, mixed_script_words, skeleton, spelling
 
 DRAFT_TTL = 4 * 3600          # a person has four hours to check a batch
 MAX_BATCH = 200
@@ -50,12 +51,15 @@ class DocumentIntake:
     def ai_available(self, org: dict) -> bool:
         return bool(self.settings.anthropic_api_key) and bool(org.get("ai_extraction"))
 
-    def _read_locally(self, filename: str, data: bytes, company: str, hints: dict | None = None) -> Extraction:
+    def _read_locally(self, filename: str, data: bytes, company: str, hints: dict | None = None,
+                      deadline: float | None = None) -> Extraction:
         if self.isolate:
-            return run_isolated("invoice_detector.documents:read_document", filename, data, company, True, hints)
+            return run_isolated("invoice_detector.documents:read_document", filename, data, company, True, hints,
+                                deadline=deadline)
         return read_document(filename, data, company, True, hints)
 
-    def extract(self, user: dict, filename: str, data: bytes) -> dict:
+    def extract(self, user: dict, filename: str, data: bytes, deadline: float | None = None) -> dict:
+        """deadline (time.monotonic()) bounds the time spent reading, counted from the request."""
         org = self.db.get_org(user["org"])
         sha = hashlib.sha256(data).hexdigest()
         previous = self.db.document_by_hash(user["org"], sha)
@@ -65,7 +69,7 @@ class DocumentIntake:
                                f"by {previous['uploaded_by']}."}
         problem, local = None, None
         try:
-            local = self._read_locally(filename, data, org["name"], self.db.reading_hints(user["org"]))
+            local = self._read_locally(filename, data, org["name"], self.db.reading_hints(user["org"]), deadline)
         except FileProblem as exc:
             problem = str(exc)
 
@@ -78,7 +82,7 @@ class DocumentIntake:
                 kind = kind_of(filename, data)
                 text = None
                 if kind == "xlsx":
-                    text = (run_isolated("invoice_detector.documents:document_text", filename, data)
+                    text = (run_isolated("invoice_detector.documents:document_text", filename, data, deadline=deadline)
                             if self.isolate else document_text(filename, data))
                 kwargs = {"post": self.ai_post} if self.ai_post else {}
                 ai = extract_with_claude(kind, data, text, org["name"], self.settings.anthropic_api_key, **kwargs)
@@ -119,7 +123,16 @@ class DocumentIntake:
         name = ex.fields.get("vendor")
         if not name:
             return
+        name = ex.fields["vendor"] = clean_text(name)
+        if mixed_script_words(name):
+            ex.warnings.append(f"\"{name}\" mixes letters from different alphabets (for example Latin and "
+                               "Cyrillic), which is how look-alike vendor names are made. It will be flagged.")
         known = self.db.vendor_names(org_id)
+        twin = [k for k in known if skeleton(k) == skeleton(name) and spelling(k) != spelling(name)]
+        if twin:
+            ex.warnings.append(f"\"{name}\" looks exactly like your vendor \"{twin[0]}\" but is written with "
+                               "different characters. Possible impersonation: it will be flagged.")
+            return
         exact = [k for k in known if _canonical(k) == _canonical(name)]
         if exact:
             ex.fields["vendor"] = exact[0]
@@ -134,7 +147,7 @@ class DocumentIntake:
     def _clean(item: dict) -> tuple[dict | None, str | None]:
         """Validate one checked draft. (row, None) or (None, reason)."""
         inv_id = str(item.get("id") or "").strip()
-        vendor = re.sub(r"\s+", " ", str(item.get("vendor") or "")).strip()
+        vendor = clean_text(item.get("vendor"))
         bank = str(item.get("bank_account") or "").strip() or None
         if not ID_PATTERN.match(inv_id):
             return None, "the invoice number is missing or has unusual characters"
