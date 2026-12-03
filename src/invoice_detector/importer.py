@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
+from .textnorm import clean_text
+
 FIELDS = ("id", "vendor", "amount", "date", "bank_account", "kind", "reference")
 REQUIRED = ("id", "vendor", "amount", "date")
 FIELD_LABELS = {"id": "Invoice number", "vendor": "Vendor", "amount": "Amount",
@@ -421,7 +423,7 @@ def convert(table: Table, mapping: dict, date_order: str = "MDY") -> Converted:
                                  "(use letters, digits, spaces and _ . / # : -)")
             if inv_id in seen:
                 raise ValueError(f"invoice number '{inv_id}' already appears on row {seen[inv_id]}")
-            vendor = _text(cell["vendor"])
+            vendor = clean_text(_text(cell["vendor"]))   # no invisible characters, no fullwidth letters
             if not vendor:
                 raise ValueError("vendor is missing")
             # A credit note is a negative amount, or a row whose Type column says so. It is

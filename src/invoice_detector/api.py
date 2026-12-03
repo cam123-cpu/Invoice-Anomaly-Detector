@@ -19,7 +19,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import Settings
 from .db import Conflict, Database, FlagsChanged
@@ -37,6 +37,7 @@ from .accounts import AccountError, Accounts
 from .mailer import from_settings as mailer_from_settings
 from .isolation import run_isolated
 from .security import RateLimitError, TokenSigner, password_problem
+from .textnorm import clean_text
 
 MAX_BULK = 1000
 MAX_BODY = 16 * 1024 * 1024   # an upload is at most 10 MB, about 13.4 MB once base64-encoded
@@ -106,6 +107,15 @@ class InvoiceIn(StrictModel):
     bank_account: str | None = Field(default=None, max_length=64)
     kind: Literal["invoice", "credit"] = "invoice"   # "credit" for a credit note; the amount stays positive
     reference: str | None = Field(default=None, max_length=64, pattern=ID_PATTERN.pattern)  # the invoice a credit applies to
+
+    @field_validator("vendor")
+    @classmethod
+    def _plain_vendor(cls, value: str) -> str:
+        """Stored the way it reads: NFKC, no zero-width or other invisible characters."""
+        value = clean_text(value)
+        if not value:
+            raise ValueError("vendor is empty once invisible characters are removed")
+        return value
 
 
 class UserIn(StrictModel):

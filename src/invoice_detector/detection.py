@@ -11,6 +11,8 @@ from datetime import date as Date
 from difflib import SequenceMatcher
 from statistics import median
 
+from .textnorm import mixed_script_words, skeleton, spelling
+
 
 @dataclass(frozen=True)
 class Invoice:
@@ -23,6 +25,7 @@ class Invoice:
     kind: str = "invoice"            # "invoice", or "credit" for a credit note (amount stays positive)
     reference: str | None = None     # on a credit note: the invoice number it says it applies to
     paid: str | None = None          # date it was marked paid, if it has been
+    bank_issue: str | None = None    # what is wrong with the bank account as written (a bad IBAN check)
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,9 @@ RULE_WEIGHT = {
     "split_invoice": 0.50,
     "near_duplicate": 0.50,
     "similar_vendor_name": 0.50,
+    "confusable_vendor_name": 0.75,
+    "mixed_script_name": 0.50,
+    "invalid_bank_account": 0.45,
     "new_vendor_large": 0.40,
     "ml_outlier": 0.35,
     "below_threshold": 0.20,
@@ -87,8 +93,12 @@ RULE_INFO = {
     "shared_bank_account": ("Shared bank account", "The same bank account is used by another vendor"),
     "amount_outlier": ("Unusual amount", "Far above this vendor's normal invoice amount"),
     "split_invoice": ("Possible split", "Several invoices in a few days that together pass the approval limit"),
-    "near_duplicate": ("Near-duplicate", "Same vendor and amount a few days apart"),
+    "near_duplicate": ("Near-duplicate", "Same vendor and (almost) the same amount a few days apart"),
     "similar_vendor_name": ("Look-alike vendor", "Vendor name is almost identical to another vendor's"),
+    "confusable_vendor_name": ("Look-alike characters",
+                               "Vendor name looks exactly like an existing vendor's but uses different characters"),
+    "mixed_script_name": ("Mixed alphabets", "Vendor name mixes letters from different alphabets in one word"),
+    "invalid_bank_account": ("Bad IBAN", "The bank account is written as an IBAN but its check digits are wrong"),
     "new_vendor_large": ("Large first invoice", "Large invoice from a vendor with almost no history"),
     "ml_outlier": ("Unusual pattern", "Statistical model found an unusual mix of amount, timing and vendor history"),
     "below_threshold": ("Just under limit", "Amount is just below the approval threshold"),
@@ -118,13 +128,17 @@ def _cents(amount: float) -> int:
 
 
 def _vendor_key(name: str) -> str:
-    """Same vendor for detection when the only difference is case or spacing.
+    """Same vendor for detection when the names look the same: case, spacing, invisible
+    characters, fullwidth forms, accents, and letters from other alphabets that look like
+    Latin ones (the Unicode confusable skeleton, see textnorm.py). "Асmе Соrр" typed with
+    Cyrillic letters is grouped with "Acme Corp", so a new bank account, a duplicate or a
+    near-duplicate is still seen; find_confusable_vendors flags the odd spelling itself.
 
     Letter differences stay different on purpose: "Acme Suppiles" must still look
     like a different vendor. Legal suffixes and punctuation are not stripped here;
     that would hide a look-alike. Document intake folds those separately, and only
     after a person can see the warning."""
-    return " ".join(name.split()).casefold()
+    return skeleton(name)
 
 
 def _by_vendor(invoices: list[Invoice]) -> dict[str, list[Invoice]]:
@@ -179,6 +193,64 @@ def find_near_duplicates(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT
             if 0 < gap <= cfg.near_duplicate_days:
                 out.append(Anomaly(cur.id, "near_duplicate", "medium",
                                    f"same vendor and amount as {prev.id}, {gap} day(s) later{_paid_note(prev)}"))
+    flagged = {a.invoice_id for a in out}
+    return out + [a for a in _close_amount_copies(invoices, cfg) if a.invoice_id not in flagged]
+
+
+CLOSE_AMOUNT_LOOKBACK = 200        # earlier invoices of the same vendor compared with each one
+CLOSE_AMOUNT_BUDGET = 2_000_000    # comparisons per run, whatever the data
+
+
+def _close_amounts(a: Invoice, b: Invoice) -> bool:
+    """Within 1% or 1.00 of each other (whichever is wider), but not the same to the cent:
+    exactly equal amounts are the duplicate and near-duplicate checks' business."""
+    ca, cb = _cents(a.amount), _cents(b.amount)
+    return 0 < abs(ca - cb) <= max(100, round(0.01 * max(ca, cb)))
+
+
+def _similar_numbers(a: str, b: str) -> bool:
+    """Invoice numbers that look like one edited into the other, not like the next number:
+    a short suffix or prefix added (1041 / 1041A / 1041-2), two neighbouring characters
+    swapped (1041 / 1014), or one digit changed so that it is not a nearby number
+    (1041 / 1941; but 1041 / 1042 is the vendor's next invoice). Numbers that are the same
+    once formatting is gone are duplicate_number's business."""
+    (ka, na), (kb, nb) = _number_key(a), _number_key(b)
+    if ka == kb or not ka or not kb:
+        return False
+    short, long_ = sorted((ka, kb), key=len)
+    if len(long_) - len(short) <= 3 and len(short) >= 3 and (long_.startswith(short) or long_.endswith(short)):
+        return True
+    if len(ka) != len(kb):
+        return False
+    diff = [i for i in range(len(ka)) if ka[i] != kb[i]]
+    if len(diff) == 2 and diff[1] == diff[0] + 1 and ka[diff[0]] == kb[diff[1]] and ka[diff[1]] == kb[diff[0]]:
+        return True
+    return len(diff) == 1 and na is not None and nb is not None and abs(na - nb) >= 10
+
+
+def _close_amount_copies(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[Anomaly]:
+    """near_duplicate, second pass: the same bill sent again with the amount nudged by a cent
+    or a rounding difference, so the exact checks miss it. Same vendor (look-alike spellings
+    included), amounts within 1% or 1.00, inside the near-duplicate window, and either on
+    the same day or with an invoice number that looks edited from the first one's."""
+    out = []
+    budget = CLOSE_AMOUNT_BUDGET
+    for group in _by_vendor(invoices).values():
+        for idx, cur in enumerate(group):
+            day = _day(cur)
+            for prev in reversed(group[max(0, idx - CLOSE_AMOUNT_LOOKBACK):idx]):
+                gap = (day - _day(prev)).days
+                if gap > cfg.near_duplicate_days:
+                    break      # sorted by date: every earlier one is further away still
+                budget -= 1
+                if budget < 0:
+                    return out
+                if _close_amounts(prev, cur) and (gap == 0 or _similar_numbers(prev.id, cur.id)):
+                    when = "the same day" if gap == 0 else f"{gap} day(s) later"
+                    out.append(Anomaly(cur.id, "near_duplicate", "medium",
+                                       f"almost the same amount as {prev.id} ({cur.amount:,.2f} vs "
+                                       f"{prev.amount:,.2f}) from the same vendor, {when}{_paid_note(prev)}"))
+                    break
     return out
 
 
@@ -300,7 +372,12 @@ def find_below_threshold(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT
 
 
 def _normalize_name(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """A name for the look-alike comparison: its skeleton (textnorm.py) without spaces or
+    punctuation. Letters of every alphabet are kept, so two Russian or Japanese names are
+    compared by their letters instead of both becoming "" and matching each other.
+    A capital I and a small l are the same shape in many fonts; once case is folded that
+    is "i" against "l", so here they count as one letter ("PayPaI" looks like "PayPal")."""
+    return re.sub(r"[\W_]", "", skeleton(name)).replace("i", "l")
 
 
 EXACT_NAME_COMPARE_LIMIT = 2000   # vendors; above this, only names sharing a start or an end are compared
@@ -357,8 +434,10 @@ def find_similar_vendor_names(invoices: list[Invoice], cfg: DetectionConfig = DE
     """A vendor whose name is almost, but not exactly, another vendor's name
     (look-alike vendors, or typos that split one vendor's history in two).
 
-    Spellings that share a vendor key (case and spacing only) are one vendor, so
-    they are not flagged here. The printed spelling is what the reviewer sees."""
+    Spellings that share a vendor key (the confusable skeleton) are one vendor, so
+    they are not flagged here; find_confusable_vendors flags those. A name with nothing
+    left to compare (only punctuation) is skipped. The printed spelling is what the
+    reviewer sees."""
     raw: dict[str, list[Invoice]] = defaultdict(list)
     for inv in invoices:
         raw[inv.vendor].append(inv)
@@ -371,8 +450,9 @@ def find_similar_vendor_names(invoices: list[Invoice], cfg: DetectionConfig = DE
         label[key] = sorted(names, key=lambda n: (-len(raw[n]), n))[0]
         groups[key] = [inv for n in names for inv in raw[n]]
     norm = {key: _normalize_name(label[key]) for key in groups}
+    norm = {key: n for key, n in norm.items() if n}
     out = []
-    for a, b in sorted(_name_pairs(list(groups), norm, cfg.name_similarity)):
+    for a, b in sorted(_name_pairs(list(norm), norm, cfg.name_similarity)):
         if SequenceMatcher(None, norm[a], norm[b]).ratio() < cfg.name_similarity:
             continue
         minor, major = (a, b) if len(groups[a]) <= len(groups[b]) else (b, a)
@@ -380,6 +460,51 @@ def find_similar_vendor_names(invoices: list[Invoice], cfg: DetectionConfig = DE
             out.append(Anomaly(inv.id, "similar_vendor_name", "medium",
                                f"vendor '{inv.vendor}' looks like existing vendor '{label[major]}'"))
     return out
+
+
+def find_confusable_vendors(invoices: list[Invoice]) -> list[Anomaly]:
+    """confusable_vendor_name: a vendor name that looks exactly like an existing vendor's but
+    is made of different characters: Cyrillic or Greek letters that look Latin, accents,
+    a zero for an O. On screen and on paper it is the same vendor; to a system matching
+    text it is a new one, with no bank-account history to compare against.
+
+    Names are grouped by skeleton. The spelling with the most invoices (then the earliest)
+    is the established one; every invoice under another spelling is flagged."""
+    by_key: dict[str, dict[str, list[Invoice]]] = defaultdict(lambda: defaultdict(list))
+    for inv in invoices:
+        by_key[_vendor_key(inv.vendor)][spelling(inv.vendor)].append(inv)
+    out = []
+    for spellings in by_key.values():
+        if len(spellings) < 2:
+            continue
+        ranked = sorted(spellings.items(), key=lambda kv: (-len(kv[1]), min(i.date for i in kv[1]), kv[0]))
+        established = Counter(i.vendor for i in ranked[0][1]).most_common(1)[0][0]
+        for _, invs in ranked[1:]:
+            for inv in invs:
+                out.append(Anomaly(inv.id, "confusable_vendor_name", "high",
+                                   f"vendor '{inv.vendor}' looks the same as existing vendor '{established}' "
+                                   "but is written with different characters (another alphabet, accents "
+                                   "or digits): possible impersonation"))
+    return out
+
+
+def find_mixed_script_names(invoices: list[Invoice]) -> list[Anomaly]:
+    """mixed_script_name: a word in the vendor name mixes alphabets ("Асme": Cyrillic А, с
+    and Latin m, e). Real names don't do that; names made to look like another do."""
+    out = []
+    for inv in invoices:
+        words = mixed_script_words(inv.vendor)
+        if words:
+            out.append(Anomaly(inv.id, "mixed_script_name", "medium",
+                               f"vendor name mixes alphabets (for example Latin and Cyrillic letters) in "
+                               f"{len(words)} word(s)"))
+    return out
+
+
+def find_bank_issues(invoices: list[Invoice]) -> list[Anomaly]:
+    """invalid_bank_account: the account was written as an IBAN, but its check digits (or its
+    length for that country) are wrong. A typo sends the payment back, or somewhere else."""
+    return [Anomaly(i.id, "invalid_bank_account", "medium", i.bank_issue) for i in invoices if i.bank_issue]
 
 
 def find_new_vendor_large(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[Anomaly]:
@@ -777,6 +902,9 @@ def detect(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> li
         *find_split_invoices(bills, cfg),
         *find_below_threshold(bills, cfg),
         *find_similar_vendor_names(invoices, cfg),
+        *find_confusable_vendors(invoices),
+        *find_mixed_script_names(invoices),
+        *find_bank_issues(invoices),
         *find_new_vendor_large(bills, cfg),
         *find_round_amounts(bills),
         *find_weekend_invoices(bills),
@@ -795,6 +923,7 @@ _RULE_FAMILIES = (
     frozenset({"duplicate", "duplicate_number", "near_duplicate"}),
     frozenset({"bank_account_change", "shared_bank_account"}),
     frozenset({"amount_outlier", "ml_outlier"}),
+    frozenset({"similar_vendor_name", "confusable_vendor_name", "mixed_script_name"}),
 )
 # A noisy review queue must not be able to switch these off. The floor is half
 # the starting weight, which keeps a lone flag at or above the risk-30 cutoff.
@@ -802,7 +931,7 @@ _RULE_FAMILIES = (
 # co-fired rule, so a rise would train the tag-along rules too.
 _POLICY_RULES = frozenset({
     "duplicate", "bank_account_change", "shared_bank_account",
-    "duplicate_number", "credited_invoice", "matched_credit",
+    "duplicate_number", "credited_invoice", "matched_credit", "confusable_vendor_name",
 })
 def learned_weights(feedback: dict[str, tuple[int, int]], prior: int = 5) -> dict[str, float]:
     """Adjust each rule's weight using a company's own review decisions.
@@ -813,7 +942,7 @@ def learned_weights(feedback: dict[str, tuple[int, int]], prior: int = 5) -> dic
     one review is stored against every rule that fired on that invoice, so a
     rise would strengthen the tag-along rules (a weekend date on a real
     duplicate) as well as the rule that mattered. Dismissals fade a rule.
-    Policy rules (duplicates, bank changes, full credits) stop at half their
+    Policy rules (duplicates, bank changes, full credits, look-alike characters) stop at half their
     starting weight, so a noisy queue cannot switch them off. Other rules fade
     to 0.05, never to zero. `prior` is how many reviews it takes before the
     counts dominate.

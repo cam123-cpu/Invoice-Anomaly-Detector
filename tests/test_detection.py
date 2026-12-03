@@ -372,3 +372,130 @@ class VendorRoutineTests(unittest.TestCase):
         weekday = [inv(f"W{k}", "WeekCo", 300.0 + k, f"2026-01-{5 + k:02d}") for k in range(4)] + \
             [inv("W9", "WeekCo", 305.0, "2026-01-17")]
         self.assertEqual([a.invoice_id for a in find_weekend_invoices(saturdays + weekday)], ["W9"])
+
+
+def text(*points: int) -> str:
+    return "".join(map(chr, points))
+
+
+# "Acme Corp" with Cyrillic A, c, e, C, o, p: it renders exactly like the Latin name.
+CYRILLIC_ACME = text(0x410, 0x441, 0x6D, 0x435, 0x20, 0x421, 0x43E, 0x72, 0x440)
+FULLWIDTH_ACME = text(0xFF21, 0xFF43, 0xFF4D, 0xFF45, 0x20, 0xFF23, 0xFF4F, 0xFF52, 0xFF50)
+ZWSP = "\N{ZERO WIDTH SPACE}"
+
+
+class LookAlikeVendorTests(unittest.TestCase):
+    """Audit HIGH-1 / LOW-2: names that look like an existing vendor but are made of other
+    characters used to dodge the bank-change, duplicate and look-alike checks."""
+
+    def history(self):
+        out = [inv(f"AC-{100 + i}", "Acme Corp", 1200.0 + i * 10, f"2026-0{i + 1}-1{i}", "bankA") for i in range(6)]
+        out += [inv(f"F{v}-1", f"Filler Vendor {chr(65 + v)}{chr(75 + v)}xyz{v}", 300.0 + v, "2026-03-04")
+                for v in range(12)]
+        return out
+
+    def fired(self, invoices, inv_id):
+        from dataclasses import replace
+        return {a.rule for a in detect(invoices, replace(DEFAULT_CONFIG, today="2026-06-30")) if a.invoice_id == inv_id}
+
+    def test_a_new_bank_account_is_seen_through_look_alike_spellings(self):
+        for name in ("Acme Corp" + ZWSP, FULLWIDTH_ACME, CYRILLIC_ACME, text(0x410) + "cme Corp"):
+            rules = self.fired(self.history() + [inv("AC-200", name, 1250.0, "2026-06-16", "bankEVIL")], "AC-200")
+            self.assertIn("bank_account_change", rules, repr(name))
+
+    def test_other_characters_raise_a_high_severity_flag(self):
+        found = detect(self.history() + [inv("AC-200", CYRILLIC_ACME, 1250.0, "2026-06-16", "bankEVIL")])
+        mine = {a.rule: a for a in found if a.invoice_id == "AC-200"}
+        self.assertEqual(mine["confusable_vendor_name"].severity, "high")
+        self.assertIn("'Acme Corp'", mine["confusable_vendor_name"].detail)
+        self.assertIn("mixed_script_name", mine)
+        # The established spelling is not the one flagged.
+        self.assertFalse({a.invoice_id for a in found if a.rule == "confusable_vendor_name"} - {"AC-200"})
+        # Invisible characters and fullwidth letters are the same text, not a look-alike.
+        for name in ("Acme Corp" + ZWSP, FULLWIDTH_ACME, "ACME  CORP"):
+            self.assertNotIn("confusable_vendor_name",
+                             self.fired(self.history() + [inv("AC-200", name, 1250.0, "2026-06-16")], "AC-200"))
+
+    def test_a_paid_invoice_copied_under_a_look_alike_name_is_still_a_duplicate(self):
+        from dataclasses import replace
+        for name in ("Acme Corp" + ZWSP, FULLWIDTH_ACME, CYRILLIC_ACME):
+            data = self.history()
+            data[5] = replace(data[5], paid="2026-06-20")
+            data.append(inv("AC-105B", name, data[5].amount, data[5].date, "bankA"))
+            self.assertIn("duplicate", self.fired(data, "AC-105B"), repr(name))
+
+    def test_names_in_other_alphabets_are_not_all_look_alikes(self):
+        names = [text(0x420, 0x43E, 0x43C, 0x430, 0x448, 0x43A, 0x430),              # Russian
+                 text(0x682A, 0x5F0F, 0x4F1A, 0x793E, 0x30C8, 0x30E8, 0x30BF),        # Japanese
+                 text(0x391, 0x3BB, 0x3C6, 0x3B1, 0x20, 0x391, 0x395),               # Greek
+                 "!!!", "???"]                                                        # nothing to compare
+        data = [inv(f"N{i}", name, 500.0 + i, "2026-03-03") for i, name in enumerate(names)]
+        self.assertEqual(find_similar_vendor_names(data), [])
+        # ...while a real look-alike in another alphabet still is one.
+        near = data + [inv("N9", text(0x420, 0x43E, 0x43C, 0x430, 0x448, 0x43A, 0x438), 700.0, "2026-03-04")]
+        self.assertEqual(len({a.invoice_id for a in find_similar_vendor_names(near)} & {"N0", "N9"}), 1)
+
+    def test_capital_i_for_small_l(self):
+        data = [inv(i, vendor="PayPal", date=f"2026-01-{i + 5:02d}") for i in range(5)] + [inv("x", vendor="PayPaI")]
+        self.assertEqual([a.invoice_id for a in find_similar_vendor_names(data)], ["x"])
+
+    def test_look_alike_flags_count_once_in_the_risk_score(self):
+        from invoice_detector.detection import Anomaly
+        one = risk_scores([Anomaly("X", "confusable_vendor_name", "high", "")])["X"]
+        both = risk_scores([Anomaly("X", "confusable_vendor_name", "high", ""),
+                            Anomaly("X", "mixed_script_name", "medium", ""),
+                            Anomaly("X", "similar_vendor_name", "medium", "")])["X"]
+        self.assertEqual(one, both)
+        self.assertGreaterEqual(learned_weights({"confusable_vendor_name": (0, 500)})["confusable_vendor_name"], 0.37)
+
+    def test_every_new_rule_has_a_weight_a_description_and_an_action(self):
+        from invoice_detector.decisions import RULE_FIX
+        from invoice_detector.detection import RULE_INFO
+        for rule in ("confusable_vendor_name", "mixed_script_name", "invalid_bank_account"):
+            self.assertIn(rule, RULE_WEIGHT)
+            self.assertIn(rule, RULE_INFO)
+            self.assertEqual(RULE_FIX[rule][0], "hold")
+
+
+class CloseAmountTests(unittest.TestCase):
+    """Audit LOW-1: a copy with the amount nudged by a cent passed every duplicate check."""
+
+    def history(self):
+        return [inv(f"AC-{100 + i}", "Acme Corp", 1200.0 + i * 10, f"2026-0{i + 1}-1{i}", "bankA") for i in range(6)]
+
+    def test_a_cent_more_on_the_same_day_is_a_near_duplicate(self):
+        data = self.history() + [inv("AC-777", "Acme Corp", 1250.01, "2026-06-15", "bankA")]
+        found = [a for a in detect(data) if a.invoice_id == "AC-777"]
+        self.assertEqual([a.rule for a in found], ["near_duplicate"])
+        self.assertIn("AC-105", found[0].detail)
+
+    def test_an_edited_number_within_the_window(self):
+        base = self.history()
+        for number in ("AC-105A", "AC-150", "AC-1050", "AC-185"):
+            data = base + [inv(number, "Acme Corp", 1262.0, "2026-06-20", "bankA")]   # within 1%, 5 days later
+            self.assertEqual([a.invoice_id for a in find_near_duplicates(data)], [number], number)
+
+    def test_ordinary_bills_are_left_alone(self):
+        base = self.history()
+        cases = {"next number": inv("AC-106", "Acme Corp", 1252.0, "2026-06-20"),
+                 "unrelated number": inv("AC-931", "Acme Corp", 1252.0, "2026-06-20"),
+                 "outside the window": inv("AC-105A", "Acme Corp", 1252.0, "2026-07-15"),
+                 "more than 1% apart": inv("AC-105A", "Acme Corp", 1290.0, "2026-06-20"),
+                 "another vendor": inv("AC-105A", "Globex", 1250.5, "2026-06-15")}
+        for case, extra in cases.items():
+            self.assertEqual(find_near_duplicates(base + [extra]), [], case)
+
+    def test_one_flag_per_invoice_and_bounded_work(self):
+        from unittest import mock
+
+        from invoice_detector import detection
+        exact_and_close = self.history() + [inv("AC-105B", "Acme Corp", 1250.0, "2026-06-18"),
+                                            inv("AC-105C", "Acme Corp", 1250.4, "2026-06-18")]
+        ids = [a.invoice_id for a in find_near_duplicates(exact_and_close)]
+        self.assertEqual(sorted(ids), ["AC-105B", "AC-105C"])
+        crowd = [inv(f"C{i}", "Crowd", 100.0 + (i % 50) / 100, "2026-01-05") for i in range(3000)]
+        with mock.patch.object(detection, "CLOSE_AMOUNT_BUDGET", 10_000):
+            import time
+            start = time.perf_counter()
+            find_near_duplicates(crowd)
+            self.assertLess(time.perf_counter() - start, 5)

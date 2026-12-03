@@ -27,6 +27,7 @@ from .documents import (LABEL_NAMES, REQUIRED, Extraction, canonical_vendor, doc
 from .importer import ID_PATTERN, FileProblem
 from .isolation import run_isolated
 from .security import AuthError, RateLimitError, TokenSigner
+from .textnorm import clean_text, mixed_script_words, skeleton, spelling
 
 DRAFT_TTL = 4 * 3600          # a person has four hours to check a batch
 MAX_BATCH = 200
@@ -119,7 +120,16 @@ class DocumentIntake:
         name = ex.fields.get("vendor")
         if not name:
             return
+        name = ex.fields["vendor"] = clean_text(name)
+        if mixed_script_words(name):
+            ex.warnings.append(f"\"{name}\" mixes letters from different alphabets (for example Latin and "
+                               "Cyrillic), which is how look-alike vendor names are made. It will be flagged.")
         known = self.db.vendor_names(org_id)
+        twin = [k for k in known if skeleton(k) == skeleton(name) and spelling(k) != spelling(name)]
+        if twin:
+            ex.warnings.append(f"\"{name}\" looks exactly like your vendor \"{twin[0]}\" but is written with "
+                               "different characters. Possible impersonation: it will be flagged.")
+            return
         exact = [k for k in known if _canonical(k) == _canonical(name)]
         if exact:
             ex.fields["vendor"] = exact[0]
@@ -134,7 +144,7 @@ class DocumentIntake:
     def _clean(item: dict) -> tuple[dict | None, str | None]:
         """Validate one checked draft. (row, None) or (None, reason)."""
         inv_id = str(item.get("id") or "").strip()
-        vendor = re.sub(r"\s+", " ", str(item.get("vendor") or "")).strip()
+        vendor = clean_text(item.get("vendor"))
         bank = str(item.get("bank_account") or "").strip() or None
         if not ID_PATTERN.match(inv_id):
             return None, "the invoice number is missing or has unusual characters"
