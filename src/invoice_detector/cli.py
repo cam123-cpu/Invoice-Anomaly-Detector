@@ -1,7 +1,9 @@
 """Command line helpers. COMPANY is the company name, in quotes if it has spaces.
 
   python -m invoice_detector.cli init                           # create .env with fresh secrets
-  python -m invoice_detector.cli migrate                        # PostgreSQL only: tables + row-level security
+  python -m invoice_detector.cli migrate                        # tables + row-level security (PostgreSQL), bank indexes
+  python -m invoice_detector.cli reindex-bank-accounts          # rebuild bank-account indexes (needs the keys)
+  python -m invoice_detector.cli set-sso-domains COMPANY [DOMAINS]  # e.g. acme.com,acme.co.uk; none = any
   python -m invoice_detector.cli create-org COMPANY             # add a company
   python -m invoice_detector.cli list-orgs
   python -m invoice_detector.cli create-user COMPANY NAME ROLE  # role: admin|accountant|auditor
@@ -253,8 +255,17 @@ def main(argv: list[str]) -> int:
         with _db(check_keys=False) as db:
             db.migrate()
             db.check_keys()
+            reindexed = None if db.bank_index_current() else db.reindex_bank_accounts()
+        if reindexed is not None:
+            print(f"Bank-account indexes rebuilt ({reindexed} changed).")
         print("Database is up to date." if db.is_postgres
-              else "Nothing to do: SQLite tables are created automatically.")
+              else "SQLite tables are created automatically; the database is up to date.")
+    elif cmd == "reindex-bank-accounts" and not args:
+        with _db() as db:
+            changed = db.reindex_bank_accounts()
+        print(f"Bank-account indexes rebuilt: {changed} changed.")
+    elif cmd == "set-sso-domains" and len(args) in (1, 2):
+        return _set_sso_domains(args[0], args[1] if len(args) == 2 else "")
     elif cmd == "create-org" and len(args) == 1:
         try:
             with _db() as db:

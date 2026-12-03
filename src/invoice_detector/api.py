@@ -243,6 +243,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                                "database could not keep companies apart. Use the limited app role "
                                "(invoice_app); DATABASE_ADMIN_URL is only for the command line.")
     db.check_keys()  # refuse to start with encryption keys that don't match the data
+    if not db.bank_index_current():
+        if db.is_postgres:   # the app role can't change invoices; the owner connection must
+            logging.getLogger("invoice_detector").warning(
+                "Stored bank-account indexes are from an older version, so a reformatted account can "
+                "look new. Run `python -m invoice_detector.cli migrate` with DATABASE_ADMIN_URL set.")
+        else:
+            db.reindex_bank_accounts()
     signer = TokenSigner(settings.secret_key)
     accounts = accounts or Accounts(db, signer, settings, mailer_from_settings(settings))
     intake = intake or DocumentIntake(db, signer, settings, isolate=settings.isolate_documents)

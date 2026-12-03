@@ -179,6 +179,55 @@ class DatabaseTests(DbTestCase):
         self.app.check_keys()  # the right keys pass and record the check value
 
 
+
+class BankAccountIndexTests(DbTestCase):
+    """Audit MEDIUM-3: "GB33-BUKB-..." and "GB33BUKB..." were two accounts to the blind index."""
+
+    def add(self, inv_id, vendor, bank, date="2026-01-05"):
+        self.app.add_invoice(self.a, inv_id, vendor, 100.0, date, bank, "tester")
+
+    def test_punctuation_does_not_make_a_new_account(self):
+        from invoice_detector.db import normalize_account
+        from invoice_detector.detection import find_shared_bank_accounts
+        same = ["GB33BUKB20201555555555", "GB33-BUKB-2020-1555-5555-55", "gb33.bukb.2020.1555.5555.55",
+                "GB33 BUKB 2020 1555 5555 55", "GB33/BUKB/20201555555555"]
+        self.assertEqual({normalize_account(a) for a in same}, {"GB33BUKB20201555555555"})
+        for i in range(3):
+            self.add(f"R{i}", "Real Vendor", same[0], f"2026-01-0{i + 1}")
+        self.add("F1", "Fake Vendor", same[1])
+        flagged = {a.invoice_id for a in find_shared_bank_accounts(self.app.detection_inputs(self.a))}
+        self.assertEqual(flagged, {"F1"})
+
+    def test_a_bad_iban_is_flagged_and_other_formats_are_not(self):
+        from invoice_detector.db import bank_account_problem
+        for good in ("GB33BUKB20201555555555", "DE89 3704 0044 0532 0130 00", "BE68539007547034",
+                     "IT60X0542811101000000123456", "021000021-123456789", "ACCT1", "12-3456-7890123-00", ""):
+            self.assertIsNone(bank_account_problem(good), good)
+        self.assertIn("check digits", bank_account_problem("GB34BUKB20201555555555"))
+        self.assertIn("characters", bank_account_problem("DE89 3704 0044 0532 0130"))
+        self.add("I1", "Acme", "GB34-BUKB-2020-1555-5555-55")
+        self.add("I2", "Acme", "GB33-BUKB-2020-1555-5555-55")
+        issues = {i.id: i.bank_issue for i in self.app.detection_inputs(self.a)}
+        self.assertIn("check digits are wrong", issues["I1"])
+        self.assertNotIn("GB34", issues["I1"])          # the account itself is never in a flag
+        self.assertIsNone(issues["I2"])
+
+    def test_reindex_rebuilds_indexes_written_the_old_way(self):
+        self.add("I1", "Acme", "GB33-BUKB-2020-1555-5555-55")
+        self.add("I2", "Acme", "GB34BUKB20201555555555")
+        old_vault = self.admin.vault(self.a)
+        with self.admin._tx(self.a) as run:            # how the previous version stored them
+            run("UPDATE invoices SET bank_idx = ?, bank_check = NULL WHERE org_id = ? AND id = ?",
+                (old_vault.blind_index("GB33-BUKB-2020-1555-5555-55"), self.a, "I1"))
+            run("UPDATE invoices SET bank_check = NULL WHERE org_id = ? AND id = ?", (self.a, "I2"))
+            run("DELETE FROM meta WHERE key = ?", ("bank_index_version",))
+        self.assertFalse(self.admin.bank_index_current())
+        self.assertEqual(self.admin.reindex_bank_accounts(), 2)
+        self.assertTrue(self.admin.bank_index_current())
+        rows = {i.id: i for i in self.app.detection_inputs(self.a)}
+        self.assertEqual(rows["I1"].bank_idx, old_vault.blind_index("GB33BUKB20201555555555"))
+        self.assertIsNotNone(rows["I2"].bank_issue)
+        self.assertEqual(self.admin.reindex_bank_accounts(), 0)   # idempotent
 class UpgradeTests(unittest.TestCase):
     def test_database_from_the_previous_version_is_upgraded(self):
         import os

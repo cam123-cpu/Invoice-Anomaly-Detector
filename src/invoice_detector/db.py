@@ -11,11 +11,13 @@ Use a connection pool (e.g. psycopg_pool) when you need more throughput.
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -58,7 +60,46 @@ SECURITY_FIELDS = ("totp_secret", "totp_enabled", "totp_last_step", "recovery_co
 
 
 def normalize_account(value: str) -> str:
-    return "".join(value.split()).upper()
+    """A bank account as the blind index sees it: letters and digits only, upper case.
+    "GB33-BUKB-2020-1555-5555-55", "gb33 bukb 2020 1555 5555 55" and "GB33BUKB20201555555555"
+    are one account, so the shared-account and new-account checks can't be dodged with
+    dashes, dots or spaces. Changing this changes every stored index: see
+    Database.reindex_bank_accounts."""
+    return re.sub(r"[^A-Z0-9]", "", unicodedata.normalize("NFKC", value).upper())
+
+
+# IBAN length for each country that uses IBANs (the ISO 13616 registry).
+IBAN_LENGTHS = {
+    "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22, "BI": 27,
+    "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DJ": 27, "DK": 18, "DO": 28,
+    "EE": 20, "EG": 29, "ES": 24, "FI": 18, "FK": 18, "FO": 18, "FR": 27, "GB": 22, "GE": 22, "GI": 23,
+    "GL": 18, "GR": 27, "GT": 28, "HR": 21, "HU": 28, "IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27,
+    "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LI": 21, "LT": 20, "LU": 20, "LV": 21, "LY": 25,
+    "MC": 27, "MD": 24, "ME": 22, "MK": 19, "MN": 20, "MR": 27, "MT": 31, "MU": 30, "NI": 28, "NL": 18,
+    "NO": 15, "OM": 23, "PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "RU": 33,
+    "SA": 24, "SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "SO": 23, "ST": 25, "SV": 28,
+    "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30,
+}
+
+
+def bank_account_problem(value: str | None) -> str | None:
+    """What is wrong with an account written as an IBAN, or None.
+
+    Only a value that starts like an IBAN of a country that uses them (two letters, two
+    digits) is checked; other account formats (US, Canadian, Australian...) are accepted
+    as they are. The message never contains the account itself."""
+    s = normalize_account(value or "")
+    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]+", s) or s[:2] not in IBAN_LENGTHS:
+        return None
+    if len(s) != IBAN_LENGTHS[s[:2]]:
+        return (f"the bank account is written as a {s[:2]} IBAN but has {len(s)} characters, "
+                f"not {IBAN_LENGTHS[s[:2]]}: mistyped or altered")
+    if int("".join(str(int(c, 36)) for c in s[4:] + s[:4])) % 97 != 1:
+        return f"the bank account is written as a {s[:2]} IBAN but its check digits are wrong: mistyped or altered"
+    return None
+
+
+BANK_INDEX_VERSION = "2"   # 2: indexes ignore punctuation, and bank_check is filled in
 
 
 def _now() -> str:
@@ -412,9 +453,9 @@ class Database:
             bank_idx = vault.blind_index(normalize_account(bank_account))
         with self._tx(org_id) as run:
             run("INSERT INTO invoices (org_id, id, vendor, amount, invoice_date, bank_enc, "
-                "bank_idx, created_by, kind, reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "bank_idx, created_by, kind, reference, bank_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (org_id, inv_id, vendor, amount, invoice_date, bank_enc, bank_idx, created_by, kind,
-                 _reference(kind, reference)))
+                 _reference(kind, reference), bank_account_problem(bank_account)))
 
     def add_invoices(self, org_id: str, invoices: list[dict], created_by: str) -> list[str]:
         """Insert many invoices in one transaction. Returns the ids that were already
@@ -426,10 +467,12 @@ class Database:
             rows.append((org_id, inv["id"], inv["vendor"], inv["amount"], inv["date"],
                          vault.encrypt(bank, f"invoices.bank:{org_id}:{inv['id']}") if bank else None,
                          vault.blind_index(normalize_account(bank)) if bank else None, created_by,
-                         inv.get("kind") or "invoice", _reference(inv.get("kind"), inv.get("reference"))))
+                         inv.get("kind") or "invoice", _reference(inv.get("kind"), inv.get("reference")),
+                         bank_account_problem(bank)))
         existing = []
         query = ("INSERT INTO invoices (org_id, id, vendor, amount, invoice_date, bank_enc, bank_idx, "
-                 "created_by, kind, reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, id) DO NOTHING")
+                 "created_by, kind, reference, bank_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                 "ON CONFLICT (org_id, id) DO NOTHING")
         if self.is_postgres:
             query = query.replace("?", "%s")
         with self._tx(org_id):
@@ -481,12 +524,46 @@ class Database:
     def detection_inputs(self, org_id: str) -> list[Invoice]:
         with self._tx(org_id) as run:
             rows = run("SELECT i.id, i.vendor, i.amount, i.invoice_date, i.bank_idx, d.totals_issue, i.kind, i.reference, "
-                       "p.paid_at FROM invoices i "
+                       "p.paid_at, i.bank_check FROM invoices i "
                        "LEFT JOIN documents d ON d.org_id = i.org_id AND d.invoice_id = i.id "
                        "LEFT JOIN payments p ON p.org_id = i.org_id AND p.invoice_id = i.id "
                        "WHERE i.org_id = ?", (org_id,))
         return [Invoice(r["id"], r["vendor"], r["amount"], r["invoice_date"], r["bank_idx"], r["totals_issue"],
-                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None) for r in rows]
+                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None, r["bank_check"]) for r in rows]
+
+    # ----- bank account indexes -----
+    def bank_index_current(self) -> bool:
+        """Were the stored bank-account indexes built the way normalize_account builds them now?"""
+        with self._tx() as run:
+            rows = run("SELECT value FROM meta WHERE key = ?", ("bank_index_version",))
+        return bool(rows) and rows[0]["value"] == BANK_INDEX_VERSION
+
+    def reindex_bank_accounts(self) -> int:
+        """Rebuild every stored bank-account blind index and IBAN check from the encrypted
+        account, after normalize_account changed. Needs the encryption keys (ENCRYPTION_KEYS
+        and INDEX_KEY, as for any start) and, on PostgreSQL, the owner connection: the app
+        role cannot change invoices. `cli migrate` runs it; it is idempotent. Returns the
+        number of invoices whose index or check changed."""
+        changed = 0
+        for org in self.list_orgs():
+            org_id = org["id"]
+            vault = self.vault(org_id)
+            with self._tx(org_id) as run:
+                rows = run("SELECT id, bank_enc, bank_idx, bank_check FROM invoices "
+                           "WHERE org_id = ? AND bank_enc IS NOT NULL", (org_id,))
+                for r in rows:
+                    account = vault.decrypt(r["bank_enc"], f"invoices.bank:{org_id}:{r['id']}")
+                    idx, check = vault.blind_index(normalize_account(account)), bank_account_problem(account)
+                    if (idx, check) != (r["bank_idx"], r["bank_check"]):
+                        run("UPDATE invoices SET bank_idx = ?, bank_check = ? WHERE org_id = ? AND id = ?",
+                            (idx, check, org_id, r["id"]))
+                        changed += 1
+        with self._tx() as run:
+            run("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                ("bank_index_version", BANK_INDEX_VERSION))
+        if changed:
+            logging.getLogger("invoice_detector").warning("Re-indexed %d stored bank accounts.", changed)
+        return changed
 
     # ----- invoice documents -----
     def document_by_hash(self, org_id: str, sha256: str) -> dict | None:
@@ -511,11 +588,13 @@ class Database:
                 bank = r.get("bank_account")
                 inserted = self.conn.execute(mark(
                     "INSERT INTO invoices (org_id, id, vendor, amount, invoice_date, bank_enc, bank_idx, created_by, "
-                    "kind, reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, id) DO NOTHING"),
+                    "kind, reference, bank_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (org_id, id) DO NOTHING"),
                     (org_id, r["id"], r["vendor"], r["amount"], r["date"],
                      vault.encrypt(bank, f"invoices.bank:{org_id}:{r['id']}") if bank else None,
                      vault.blind_index(normalize_account(bank)) if bank else None, created_by,
-                     r.get("kind") or "invoice", _reference(r.get("kind"), r.get("reference")))).rowcount
+                     r.get("kind") or "invoice", _reference(r.get("kind"), r.get("reference")),
+                     bank_account_problem(bank))).rowcount
                 if not inserted:
                     skipped.append(r["id"])
                     continue

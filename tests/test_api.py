@@ -451,6 +451,30 @@ class ControlsApiTests(DbTestCase):
         self.assertEqual(self.client.post("/payments", json={"invoice_ids": []}, headers=self.erin).status_code, 422)
 
 
+    def test_a_look_alike_vendor_with_new_bank_details_is_flagged_and_cannot_be_paid(self):
+        """Audit HIGH-1, end to end: an accountant entered "Acme Corp" in Cyrillic letters with a
+        new IBAN. It was not flagged, so the same person could mark it paid."""
+        history = [self.invoice(f"AC-{100 + i}", vendor="Acme Corp", amount=1200.0 + i * 10,
+                                date=f"2026-0{i + 1}-1{i}", bank_account="GB33BUKB20201555555555") for i in range(6)]
+        self.client.post("/invoices/bulk", json=history, headers=self.alice)
+        cyrillic = "".join(map(chr, (0x410, 0x441, 0x6D, 0x435, 0x20, 0x421, 0x43E, 0x72, 0x440)))
+        fake = self.invoice("AC-921", vendor=cyrillic, amount=1260.0, date="2026-07-20",
+                            bank_account="IT60X0542811101000000123456")
+        self.assertEqual(self.client.post("/invoices", json=fake, headers=self.erin).status_code, 201)
+        self.client.post("/detect", headers=self.erin)
+        item = self.queue()["AC-921"]
+        self.assertTrue({"confusable_vendor_name", "bank_account_change", "mixed_script_name"} <= set(item["rules"]))
+        self.assertEqual(item["decision"], "review")
+        self.assertEqual(self.client.post("/payments", json={"invoice_ids": ["AC-921"]}, headers=self.erin).status_code, 409)
+        self.assertEqual(self.client.post("/review/AC-921", json={"verdict": "dismissed"}, headers=self.erin).status_code, 403)
+        # A copy of the IBAN written with dashes is the same account, not a new one.
+        dashed = self.invoice("AC-922", vendor="Acme Corp", amount=1270.0, date="2026-07-21",
+                              bank_account="GB33-BUKB-2020-1555-5555-55")
+        self.client.post("/invoices", json=dashed, headers=self.alice)
+        self.client.post("/detect", headers=self.alice)
+        self.assertNotIn("bank_account_change", self.queue().get("AC-922", {}).get("rules", []))
+
+
 @unittest.skipUnless(HAVE_API_DEPS, "fastapi/httpx not installed")
 class SignInApiTests(DbTestCase):
     """The HTTP wiring of sign-in; the rules themselves are tested in test_accounts.py."""

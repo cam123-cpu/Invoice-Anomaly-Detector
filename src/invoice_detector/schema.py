@@ -202,7 +202,7 @@ GRANT SELECT, INSERT, DELETE ON payments TO invoice_app;
 GRANT SELECT, INSERT ON users TO invoice_app;
 GRANT UPDATE (password_hash, totp_secret, totp_enabled, totp_last_step, recovery_codes, session_epoch, disabled)
   ON users TO invoice_app;
-GRANT SELECT, INSERT ON meta TO invoice_app;  -- holds only the encryption-key check
+GRANT SELECT, INSERT ON meta TO invoice_app;  -- holds only the encryption-key check and the bank-index version
 GRANT SELECT, INSERT ON invoices TO invoice_app;
 GRANT SELECT, INSERT, DELETE ON anomalies TO invoice_app;
 GRANT SELECT, INSERT, UPDATE ON reviews TO invoice_app;
