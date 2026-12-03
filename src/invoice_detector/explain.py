@@ -1,21 +1,38 @@
 """Optional plain-English explanations using the Anthropic API.
 
-Privacy: the prompt contains only invoice IDs, rule names and numbers. No bank details,
-no vendor names. If there is no API key, or the call fails, a template is used instead.
+Privacy: the prompt contains only invoice IDs, rule names (with the rule's fixed, generic
+description) and the figures from each flag: amounts, counts, dates. The flag's own text is
+not sent, because it names vendors ("vendor 'X' looks like existing vendor 'Y'"). No bank
+details, no vendor names. If there is no API key, or the call fails, a template is used
+instead; that local text does include the full details.
 """
 import json
 import os
+import re
 import urllib.request
+
+from .detection import RULE_INFO
 
 API_URL = "https://api.anthropic.com/v1/messages"
 DEFAULT_MODEL = "claude-haiku-5-5"  # override with ANTHROPIC_MODEL
 
 
+_FIGURE = re.compile(r"\d{4}-\d{2}-\d{2}|\d[\d,]*(?:\.\d+)?")
+
+
+def _figures(detail: str) -> str:
+    """The numbers and dates in a flag's text, without the words (which may be names)."""
+    found = _FIGURE.findall(str(detail or ""))
+    return ", ".join(found[:8]) if found else "none"
+
+
 def build_prompt(anomalies: list[dict]) -> str:
-    lines = [f"- invoice {a['invoice_id']}: [{a['severity']}] {a['rule']}: {a['detail']}"
+    lines = [f"- invoice {a['invoice_id']}: [{a['severity']}] {a['rule']} "
+             f"({RULE_INFO.get(a['rule'], ('', 'see the rule name'))[1]}); figures: {_figures(a['detail'])}"
              for a in anomalies[:20]]
     return ("You are helping an accounts-payable reviewer. For each flagged invoice below, "
             "explain in one or two plain sentences why it was flagged and what to check next. "
+            "Vendor names are left out on purpose. "
             "Do not accuse anyone of fraud; these are signals for human review.\n\n"
             + "\n".join(lines))
 
