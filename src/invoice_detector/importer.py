@@ -84,6 +84,7 @@ class Converted:
     errors: list[dict] = field(default_factory=list)  # {"row": n, "message": "..."}
     blank_rows: int = 0
     lines: dict[str, int] = field(default_factory=dict)  # invoice id -> spreadsheet row number
+    warnings: list[str] = field(default_factory=list)    # read, but worth a person's check
 
 
 def normalize_header(value) -> str:
@@ -314,9 +315,51 @@ _TEXT_DATE_FORMATS = ("%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%b %d %
                       "%d-%b-%Y", "%d-%b-%y", "%d %b %y")
 
 
-def parse_amount(value, signed: bool = False) -> float:
+def _amount_text(text: str) -> str:
+    return _CURRENCY.sub("", text).replace(" ", "").replace(" ", "").replace("'", "").strip("()+-")
+
+
+def detect_decimal_style(values) -> tuple[str, bool]:
+    """('point' or 'comma', ambiguous) for a column of amounts, like detect_date_order.
+
+    "12,50" or "1.234,56" or "1.234.567" prove a decimal comma; "12.50", "1,234.56" or
+    "1,234,567" prove a decimal point. "1.250" and "1,250" prove nothing: one thousand two
+    hundred and fifty, or one and a quarter. A column with only those (or with proof both
+    ways) is ambiguous, and the caller must say so rather than guess."""
+    point = comma = unsure = False
+    for value in values:
+        if not isinstance(value, str):
+            continue             # a number cell from Excel has no formatting to misread
+        t = _amount_text(value)
+        if "," in t and "." in t:
+            point |= t.rfind(".") > t.rfind(",")
+            comma |= t.rfind(",") > t.rfind(".")
+        elif "," in t:
+            if re.fullmatch(r"\d{1,3}(,\d{3})+", t):
+                point |= t.count(",") > 1
+                unsure |= t.count(",") == 1
+            elif re.fullmatch(r"\d+,\d+", t):
+                comma = True
+        elif "." in t:
+            if re.fullmatch(r"\d{1,3}(\.\d{3})+", t):
+                comma |= t.count(".") > 1
+                unsure |= t.count(".") == 1
+            elif re.fullmatch(r"\d+\.\d+", t):
+                point = True
+    if comma and not point:
+        return "comma", False
+    if point and not comma:
+        return "point", False
+    return "point", unsure or (point and comma)
+
+
+def parse_amount(value, signed: bool = False, decimal: str | None = None) -> float:
     """A positive amount. With signed=True a negative amount is allowed and returned as
-    negative: that's how most systems export credit notes (-120.00, (120.00), 120.00-)."""
+    negative: that's how most systems export credit notes (-120.00, (120.00), 120.00-).
+
+    decimal is the column's style from detect_decimal_style ("point" or "comma"); then
+    "1.250" and "1,250" are read the column's way, and a value written the other way is an
+    error, not a silent misreading. Without it each value is judged on its own."""
     if isinstance(value, bool):
         raise ValueError("amount is not a number")
     if isinstance(value, (int, float)):
@@ -330,8 +373,20 @@ def parse_amount(value, signed: bool = False) -> float:
             or text.startswith("-")   # after the currency sign is gone: $-5 and -$5 both count
         text = text.strip("()+-")
         if "," in text and "." in text:
-            decimal = "," if text.rfind(",") > text.rfind(".") else "."
-            text = text.replace("." if decimal == "," else ",", "").replace(",", ".")
+            mark = "," if text.rfind(",") > text.rfind(".") else "."
+            if decimal and mark != {"comma": ",", "point": "."}[decimal]:
+                raise ValueError(f"amount '{value}' is written differently from the rest of the column")
+            text = text.replace("." if mark == "," else ",", "").replace(",", ".")
+        elif decimal == "comma" and ("," in text or "." in text):
+            if "." in text and not re.fullmatch(r"\d{1,3}(\.\d{3})+(,\d+)?", text):
+                raise ValueError(f"amount '{value}' is written differently from the rest of the column")
+            text = text.replace(".", "").replace(",", ".")
+        elif decimal == "point" and "," in text:
+            if not re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", text):
+                raise ValueError(f"amount '{value}' is written differently from the rest of the column")
+            text = text.replace(",", "")
+        elif decimal == "point":
+            pass
         elif "," in text:
             text = text.replace(",", "") if re.fullmatch(r"\d{1,3}(,\d{3})+", text) \
                 else text.replace(",", ".")
@@ -447,10 +502,21 @@ def validate_mapping(mapping: dict, headers: list[str]) -> dict[str, str | None]
     return clean
 
 
-def convert(table: Table, mapping: dict, date_order: str = "MDY") -> Converted:
+DECIMAL_WARNING = ("Amounts like 1.250 or 1,250 could mean one thousand two hundred and fifty or one and a "
+                   "quarter, and nothing else in the amount column settles it. They were read as 1,250 = 1250 "
+                   "and 1.250 = 1.25. If that's wrong, choose the number format and check these invoices.")
+
+
+def convert(table: Table, mapping: dict, date_order: str = "MDY", decimal_style: str | None = None) -> Converted:
+    """decimal_style: "point", "comma", or None to work it out from the amount column."""
     mapping = validate_mapping(mapping, table.headers)
     index = {f: table.headers.index(h) for f, h in mapping.items() if h}
     out = Converted()
+    if decimal_style is None:
+        style, ambiguous = detect_decimal_style(row[index["amount"]] for row in table.rows)
+        decimal_style = None if ambiguous else style
+        if ambiguous:
+            out.warnings.append(DECIMAL_WARNING)
     seen: dict[str, int] = {}
     for offset, row in enumerate(table.rows):
         line = table.first_row_number + offset
@@ -472,7 +538,7 @@ def convert(table: Table, mapping: dict, date_order: str = "MDY") -> Converted:
                 raise ValueError("vendor is missing")
             # A credit note is a negative amount, or a row whose Type column says so. It is
             # stored as its own kind with a positive amount.
-            amount = parse_amount(cell["amount"], signed=True)
+            amount = parse_amount(cell["amount"], signed=True, decimal=decimal_style)
             credit = amount < 0 or is_credit_text(cell.get("kind"))
             invoice = {"id": inv_id, "vendor": vendor[:120],
                        "amount": abs(amount),
@@ -498,6 +564,8 @@ def preview(table: Table, sample: int = 8) -> dict:
         i = table.headers.index(mapping["date"])
         date_values = [r[i] for r in table.rows]
     order, ambiguous = detect_date_order(date_values)
+    amounts = [r[table.headers.index(mapping["amount"])] for r in table.rows] if mapping["amount"] else []
+    decimal, decimal_ambiguous = detect_decimal_style(amounts)
     return {
         "sheet": table.sheet,
         "sheets": table.sheets,
@@ -506,6 +574,8 @@ def preview(table: Table, sample: int = 8) -> dict:
         "mapping": mapping,
         "date_order": order,
         "date_order_ambiguous": ambiguous,
+        "decimal_style": decimal,
+        "decimal_style_ambiguous": decimal_ambiguous,
         "sample_rows": [[_text(v) for v in r] for r in table.rows[:sample]],
         "fields": [{"name": f, "label": FIELD_LABELS[f], "required": f in REQUIRED} for f in FIELDS],
     }

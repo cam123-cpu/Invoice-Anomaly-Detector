@@ -185,6 +185,8 @@ class FileIn(StrictModel):
 class MappedFileIn(FileIn):
     mapping: dict[str, str | None]
     date_order: Literal["MDY", "DMY"] = "MDY"
+    # "point": 1,234.50; "comma": 1.234,50. Leave out to work it out from the amount column.
+    decimal_style: Literal["point", "comma"] | None = None
 
 
 class ImportIn(MappedFileIn):
@@ -681,7 +683,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         spend(export_limiter, user["org"], "annotated workbooks")
         table = read_upload(body, user, request)
         try:
-            result = convert(table, {f: body.mapping.get(f) for f in FIELDS}, body.date_order)
+            result = convert(table, {f: body.mapping.get(f) for f in FIELDS}, body.date_order, body.decimal_style)
         except FileProblem as exc:
             raise HTTPException(422, str(exc)) from None
         org = user["org"]
@@ -805,7 +807,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         table = read_upload(body, user, request)
         mapping = {f: body.mapping.get(f) for f in FIELDS}
         try:
-            result = convert(table, mapping, body.date_order)
+            result = convert(table, mapping, body.date_order, body.decimal_style)
         except FileProblem as exc:
             raise HTTPException(422, str(exc)) from None
         existing = db.add_invoices(user["org"], result.invoices, user["sub"])
@@ -824,7 +826,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 "credit_notes": sum(1 for inv in result.invoices
                                     if inv["kind"] == "credit" and inv["id"] not in stored),
                 "error_count": len(result.errors), "errors": result.errors[:200],
-                "detection": detection}
+                "warnings": result.warnings, "detection": detection}
 
     @app.get("/invoices/{inv_id:path}/bank")
     def bank_account(inv_id: str, user: dict = Depends(require("admin"))) -> dict:

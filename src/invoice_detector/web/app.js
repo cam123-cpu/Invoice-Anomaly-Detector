@@ -969,6 +969,7 @@ async function uploadView() {
     try { saved = JSON.parse(store.get(memoryKey, true) || "null"); } catch { saved = null; }
     const mapping = Object.assign({}, info.mapping, saved && saved.mapping);
     let dateOrder = (saved && saved.date_order) || info.date_order;
+    let decimalStyle = (saved && saved.decimal_style) || info.decimal_style;
 
     const err = h("div", { class: "error-box hidden", role: "alert" });
     const previewTable = h("div", { class: "table-wrap" });
@@ -991,6 +992,10 @@ async function uploadView() {
       h("option", { value: "MDY" }, "Month first: 03/05/2026 is March 5"),
       h("option", { value: "DMY" }, "Day first: 03/05/2026 is 3 May"));
     orderSel.value = dateOrder;
+    const decimalSel = h("select", { id: "decimal-style", onchange: () => { decimalStyle = decimalSel.value; } },
+      h("option", { value: "point" }, "Decimal point: 1,234.50"),
+      h("option", { value: "comma" }, "Decimal comma: 1.234,50"));
+    decimalSel.value = decimalStyle;
     const detect = h("input", { type: "checkbox", id: "run-detect", checked: true });
     const sheetSel = info.sheets && info.sheets.length > 1 ? h("select", { id: "sheet",
       onchange: () => readFile(file, sheetSel.value) }, info.sheets.map((n) => h("option", { value: n }, n))) : null;
@@ -1005,9 +1010,10 @@ async function uploadView() {
       go.disabled = true;
       go.textContent = "Importing…";
       try {
-        const request = { filename, content_base64: content, sheet: info.sheet, mapping, date_order: dateOrder };
+        const request = { filename, content_base64: content, sheet: info.sheet, mapping, date_order: dateOrder,
+          decimal_style: decimalStyle };
         const result = await api("POST", "/import", { ...request, run_detection: detect.checked });
-        store.set(memoryKey, JSON.stringify({ mapping, date_order: dateOrder }), true);
+        store.set(memoryKey, JSON.stringify({ mapping, date_order: dateOrder, decimal_style: decimalStyle }), true);
         await refreshCount();
         updateNavCount();
         resultStep(filename, result, request, file);
@@ -1033,9 +1039,12 @@ async function uploadView() {
           h("label", { for: "sheet" }, "Import sheet: "), sheetSel, " Import each one in turn to add them all.") : null,
         sheetSel ? spacer(12) : null,
         h("div", { class: "map-grid" }, selects,
-          h("label", { class: "field", for: "date-order" }, "Date format", orderSel)),
+          h("label", { class: "field", for: "date-order" }, "Date format", orderSel),
+          h("label", { class: "field", for: "decimal-style" }, "Number format", decimalSel)),
         info.date_order_ambiguous && !saved ? h("div", { class: "note", role: "note" },
-          "Dates like 03/05/2026 could mean March 5 or 3 May, and nothing in this file settles it. Check the date format above.") : null),
+          "Dates like 03/05/2026 could mean March 5 or 3 May, and nothing in this file settles it. Check the date format above.") : null,
+        info.decimal_style_ambiguous && !(saved && saved.decimal_style) ? h("div", { class: "note", role: "note", id: "decimal-note" },
+          "Amounts like 1.250 could mean one thousand two hundred and fifty or 1.25, and nothing in this file settles it. Check the number format above.") : null),
       spacer(16), h("h2", {}, "First rows of your file"), previewTable, spacer(16),
       err, spacer(8),
       h("div", { class: "row" },
@@ -1061,6 +1070,7 @@ async function uploadView() {
         h("button", { class: "btn", onclick: () => chooseStep() }, "Upload another file")),
       spacer(8), h("p", { class: "muted small" },
         "The download is your own workbook with Risk, Review status, Flags and Why flagged columns added to each row, risky rows shaded, and a ranked “Flagged invoices” sheet. Your data and formulas are unchanged; pictures and charts are not copied."),
+      (r.warnings || []).map((w) => h("div", {}, spacer(8), h("div", { class: "note", role: "note" }, w))),
       r.blank_rows ? h("div", {}, spacer(8), h("p", { class: "muted small" }, r.blank_rows === 1 ? "1 blank or total row was ignored." : `${whole.format(r.blank_rows)} blank or total rows were ignored.`)) : null,
       r.errors.length ? h("div", {}, spacer(16), h("h2", {}, "Rows that were not imported"),
         h("p", { class: "muted" }, "Fix these in your file and upload it again. Rows already imported are skipped automatically."),

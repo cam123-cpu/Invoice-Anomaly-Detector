@@ -193,6 +193,8 @@ def _import(company: str, path: str) -> int:
     if info["date_order_ambiguous"]:
         print("Note: dates like 05/03/2026 were read as month/day/year. If that's wrong, use the "
               "web app's upload page, which lets you choose.")
+    for warning in result.warnings:
+        print(f"Note: {warning}")
     with _db() as db:
         org_id = _org(db, company)
         if org_id is None:

@@ -206,6 +206,64 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class DecimalStyleTests(unittest.TestCase):
+    """Audit LOW-3: "1.250" was read as 1.25 and "12.500" as 12.5, silently."""
+
+    def convert_amounts(self, amounts, style=None):
+        from invoice_detector.importer import Table
+        table = Table(["Invoice", "Vendor", "Amount", "Date"],
+                      [[f"I{i}", "Acme", a, "2026-01-05"] for i, a in enumerate(amounts)])
+        result = convert(table, {"id": "Invoice", "vendor": "Vendor", "amount": "Amount", "date": "Date"},
+                         "MDY", style)
+        return [i["amount"] for i in result.invoices], result.errors, result.warnings
+
+    def test_the_column_decides(self):
+        from invoice_detector.importer import detect_decimal_style
+        self.assertEqual(detect_decimal_style(["1.250", "12,50"]), ("comma", False))
+        self.assertEqual(detect_decimal_style(["1,250", "12.50"]), ("point", False))
+        self.assertEqual(detect_decimal_style(["1.250", "12.500"]), ("point", True))
+        self.assertEqual(detect_decimal_style(["1.250", 1250.0]), ("point", True))
+        self.assertEqual(detect_decimal_style(["12.50", "12,50"]), ("point", True))   # proof both ways
+        self.assertEqual(detect_decimal_style([1250.0, 12.5]), ("point", False))        # numbers: nothing to misread
+
+    def test_european_thousands_are_read_as_thousands(self):
+        amounts, errors, warnings = self.convert_amounts(["1.250", "12.500", "99,95", "1.234,50"])
+        self.assertEqual((amounts, errors, warnings), ([1250.0, 12500.0, 99.95, 1234.5], [], []))
+
+    def test_an_undecided_column_is_read_as_before_with_a_warning(self):
+        amounts, errors, warnings = self.convert_amounts(["1.250", "12.500"])
+        self.assertEqual(amounts, [1.25, 12.5])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("1.250", warnings[0])
+        amounts, _, warnings = self.convert_amounts(["1.250", "12.500"], "comma")   # the person chose
+        self.assertEqual((amounts, warnings), ([1250.0, 12500.0], []))
+
+    def test_a_value_written_the_other_way_is_an_error_not_a_guess(self):
+        amounts, errors, _ = self.convert_amounts(["12,50", "1.234,50", "7.5"], "comma")
+        self.assertEqual(amounts, [12.5, 1234.5])
+        self.assertIn("written differently", errors[0]["message"])
+        self.assertEqual(parse_amount("1,250", decimal="point"), 1250.0)
+        self.assertEqual(parse_amount("1.250", decimal="point"), 1.25)
+        with self.assertRaises(ValueError):
+            parse_amount("12,5", decimal="point")
+
+    def test_preview_reports_the_style(self):
+        table = read_table("a.csv", "Invoice;Vendor;Amount;Date\nI1;Acme;1.250;2026-01-05\n".encode())
+        info = preview(table)
+        self.assertEqual((info["decimal_style"], info["decimal_style_ambiguous"]), ("point", True))
+
+
+class VendorTextTests(unittest.TestCase):
+    """Audit HIGH-1: names are stored the way they read."""
+
+    def test_invisible_characters_and_fullwidth_letters_are_cleaned_on_import(self):
+        fullwidth = "".join(map(chr, (0xFF21, 0xFF43, 0xFF4D, 0xFF45)))
+        csv = f"Invoice,Vendor,Amount,Date\nI1,Acme\N{ZERO WIDTH SPACE} Corp,10,2026-01-05\nI2,{fullwidth},10,2026-01-05\n"
+        table = read_table("a.csv", csv.encode())
+        result = convert(table, preview(table)["mapping"])
+        self.assertEqual([i["vendor"] for i in result.invoices], ["Acme Corp", "Acme"])
+
+
 class WorkbookSizeTests(unittest.TestCase):
     """Audit MEDIUM-1: a small workbook whose second sheet held millions of one-cell rows
     passed the reader (it stops at 50,020 rows a sheet) and was then opened in full."""
