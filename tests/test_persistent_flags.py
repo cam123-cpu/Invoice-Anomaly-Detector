@@ -51,6 +51,23 @@ class PersistentFlagTests(DbTestCase):
         self.add(14, "MULE-9", "M", start=11)
         self.assertIn(("M20", "bank_account_change"), self.run_detection())
 
+    def test_a_real_vendor_quoted_in_a_fraud_is_cleared_with_one_decision(self):
+        """Otherwise a fake invoice quoting a competitor's account would freeze that competitor for good."""
+        self.add(9, "GOOD-1", "G")
+        self.add(6, "BEE-2", "B", vendor="Bee Logistics")
+        self.add(1, "BEE-2", "M", start=10)             # "Acme" asks for money to Bee's account
+        self.run_detection()
+        self.assertNotIn("bank_account_change", self.stored("B1"))
+        self.app.set_review(self.a, "M10", "confirmed", "alice")
+        self.run_detection()
+        self.assertTrue(all("bank_account_change" in self.stored(f"B{i}") for i in range(6)))
+        self.app.set_review(self.a, "B1", "dismissed", "alice", because="bank_account_change")
+        self.run_detection()
+        self.assertFalse(any("bank_account_change" in self.stored(f"B{i}") for i in range(6)))
+        self.add(1, "BEE-2", "M", start=11)             # still never trusted for Acme
+        self.run_detection()
+        self.assertIn("bank_account_change", self.stored("M11"))
+
     def test_accepting_a_large_change_counts_only_after_the_second_approval(self):
         self.app.create_user(self.a, "alice", "alice-password-123", "admin")
         self.app.create_user(self.a, "bob", "bob-password-1234", "accountant")

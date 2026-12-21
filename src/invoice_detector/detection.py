@@ -400,12 +400,17 @@ def find_bank_account_changes(invoices: list[Invoice]) -> list[Anomaly]:
     dates. An account becomes trusted when money has gone to it (an invoice to it was paid) or
     when a person checked it (bank_review "ok"). If nothing from this vendor has been marked
     paid, its main account is trusted: the one on most invoices, and an older one it clearly
-    used before that. An account a person called fraud is never trusted, for any vendor.
+    used before that. An account a person called fraud is held for every vendor that uses it.
+    Another vendor may really own it (a fake invoice can quote a real supplier's account, which
+    would otherwise freeze that supplier), so for that vendor alone one "ok" from a person
+    clears it. Having been paid on it is not enough: a fraudster's shell company may have been.
     Credit notes don't count: nobody is paid by one."""
     bills = [i for i in invoices if i.kind == "invoice"]
-    fraud = {i.bank_idx for i in bills if i.bank_idx and i.bank_review == "fraud"}
+    called_fraud = {i.bank_idx: i.id for i in bills if i.bank_idx and i.bank_review == "fraud"}
     out = []
     for group in _by_vendor(bills).values():
+        own = {i.bank_idx for i in group if i.bank_review == "fraud"}
+        fraud = set(called_fraud) - ({i.bank_idx for i in group if i.bank_review == "ok"} - own)
         used = Counter(i.bank_idx for i in group if i.bank_idx)
         trusted = {i.bank_idx for i in group if i.bank_idx and (i.paid or i.bank_review == "ok")} - fraud
         if used and not trusted:
@@ -419,7 +424,10 @@ def find_bank_account_changes(invoices: list[Invoice]) -> list[Anomaly]:
             others = used.total() - used[inv.bank_idx]
             if inv.bank_idx in fraud:
                 out.append(Anomaly(inv.id, "bank_account_change", "high",
-                                   "asks for payment to a bank account a reviewer confirmed as fraud"))
+                                   "asks for payment to a bank account a reviewer confirmed as fraud" +
+                                   ("" if inv.bank_idx in own else
+                                    f" on {called_fraud[inv.bank_idx]}, from another vendor. If it really is this "
+                                    "vendor's account, dismiss one of these and the rest clear")))
             elif inv.bank_idx not in trusted and others >= 3:
                 out.append(Anomaly(inv.id, "bank_account_change", "high",
                                    f"a bank account this vendor has never been paid on; {others} other invoice(s) "

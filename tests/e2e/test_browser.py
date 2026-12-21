@@ -282,7 +282,10 @@ class BrowserTest(unittest.TestCase):
             p.click("button:text('Download Excel')")
         report = xlsx(dl.value.path())["Review queue"]
         self.assertEqual([c.value for c in report[1]][:3], ["Risk", "Invoice", "Vendor"])
-        self.assertEqual(report.cell(2, 2).value, "INV-0245")  # highest risk first
+        # Highest risk first. INV-0249, confirmed above, quoted another vendor's bank account, so that
+        # vendor's invoices are held until a person accepts the account; INV0191 has a second flag as well.
+        self.assertEqual(report.cell(2, 2).value, "INV0191")
+        self.assertIn("confirmed as fraud on INV-0249", str([c.value for c in report[2]]))
         p.fill("input[type=search]", "Q1-")
         p.wait_for_selector("td.mono:text-is('Q1-005')")
         self.assertIn("Duplicate", p.inner_text("tr:has(td.mono:text-is('Q1-005'))"))

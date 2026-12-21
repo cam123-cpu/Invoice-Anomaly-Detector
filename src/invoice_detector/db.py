@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from .config import Settings
 from .controls import needs_second_approval
 from .crypto import Vault
-from .detection import Anomaly, Invoice
+from .detection import Anomaly, Invoice, _vendor_key
 from .decisions import ACTIONS, deciding_rule, suggested_action
 from .schema import ADDED_COLUMNS, POSTGRES_SECURITY, POSTGRES_TABLES, SQLITE_SCHEMA, USERNAME_INDEX
 from .security import RateLimitError, hash_password
@@ -533,19 +533,8 @@ class Database:
                        "LEFT JOIN payments p ON p.org_id = i.org_id AND p.invoice_id = i.id "
                        "WHERE i.org_id = ?", (org_id,))
         reviewers = self.count_reviewers(org_id)
-
-        def bank_review(r: dict) -> str | None:
-            """What people decided about this invoice's bank account, if that is what they decided."""
-            if r["deciding_rule"] != "bank_account_change":
-                return None
-            if r["verdict"] == "confirmed":
-                return "fraud"
-            waiting = needs_second_approval(r["amount"], r["kind"], r["approval_threshold"], r["verdict"], "pay",
-                                            reviewers) and not r["approved_by"]
-            return None if waiting else "ok"
-
         return [Invoice(r["id"], r["vendor"], r["amount"], r["invoice_date"], r["bank_idx"], r["totals_issue"],
-                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None, r["bank_check"], bank_review(r))
+                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None, r["bank_check"], _bank_verdict(r, reviewers))
                 for r in rows]
 
     # ----- bank account indexes -----
@@ -675,6 +664,7 @@ class Database:
         wanted: dict[tuple[str, str], tuple[str, str]] = {}
         for a in anomalies:
             wanted.setdefault((a.invoice_id, a.rule), (a.severity, a.detail))
+        reviewers = self.count_reviewers(org_id)
         mark = (lambda q: q.replace("?", "%s")) if self.is_postgres else (lambda q: q)
         with self._tx(org_id) as run:
             if self.is_postgres:   # two servers detecting for the same company: one after the other
@@ -687,7 +677,17 @@ class Database:
                 paid = {r["invoice_id"] for r in run("SELECT invoice_id FROM payments WHERE org_id = ?", (org_id,))}
                 seen = {r["invoice_id"]: set((r["rules"] or "").split(",")) for r in
                         run("SELECT invoice_id, rules FROM reviews WHERE org_id = ?", (org_id,))}
+                accounts = {r["id"]: (_vendor_key(r["vendor"]), r["bank_idx"]) for r in
+                            run("SELECT id, vendor, bank_idx FROM invoices WHERE org_id = ?", (org_id,))}
+                # A person who accepts a vendor's account accepts it for all of that vendor's invoices.
+                accepted = {accounts[r["invoice_id"]] for r in run(
+                    "SELECT r.invoice_id, r.verdict, r.deciding_rule, r.approved_by, i.amount, i.kind, "
+                    "o.approval_threshold FROM reviews r JOIN orgs o ON o.id = r.org_id "
+                    "JOIN invoices i ON i.org_id = r.org_id AND i.id = r.invoice_id WHERE r.org_id = ?", (org_id,))
+                    if _bank_verdict(r, reviewers) == "ok"}
                 for (inv, rule), (severity, detail) in gone.items():
+                    if rule == "bank_account_change" and accounts.get(inv) in accepted:
+                        continue
                     if inv not in paid and rule not in seen.get(inv, ()):
                         wanted[(inv, rule)] = (severity, detail if detail.endswith(KEPT_FLAG) else detail + KEPT_FLAG)
             stale = [(org_id, inv, rule) for (inv, rule), value in current.items() if wanted.get((inv, rule)) != value]
@@ -877,6 +877,17 @@ class Database:
         with self._tx(org_id) as run:
             return run("SELECT at, username, action, detail FROM audit_log WHERE org_id = ? "
                        "ORDER BY id DESC LIMIT ?", (org_id, limit))
+
+
+def _bank_verdict(r: dict, reviewers: int) -> str | None:
+    """What people decided about an invoice's bank account ("ok", "fraud"), if that is what
+    their review was about. Accepting a large one counts once the second person has agreed."""
+    if r["deciding_rule"] != "bank_account_change":
+        return None
+    if r["verdict"] == "confirmed":
+        return "fraud"
+    waiting = needs_second_approval(r["amount"], r["kind"], r["approval_threshold"], r["verdict"], "pay", reviewers)
+    return None if waiting and not r["approved_by"] else "ok"
 
 
 def _qualified(columns: str) -> str:
