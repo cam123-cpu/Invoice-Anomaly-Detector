@@ -145,7 +145,10 @@ class BrowserTest(unittest.TestCase):
         cls.pw.stop()
         for process in (cls.server, cls.idp):
             if process:
-                process.terminate()
+                if os.name == "nt":   # a venv's python.exe is a launcher: stop the real server under it too
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+                else:
+                    process.terminate()
                 process.wait(10)
         cls.tmp.cleanup()
 
