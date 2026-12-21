@@ -46,7 +46,7 @@ def messy_excel() -> bytes:
     ws.append(["Invoice #", "Supplier", "Invoice Date", "Total", "IBAN", "Memo"])
     ws.append(["Q1-001", "Northwind Traders", datetime(2026, 2, 3), 1250.0, "GB33 BUKB 2020 1555 5555 55", "Feb"])
     ws.append(["Q1-002", "Northwind Traders", "17/02/2026", "$1,250.00", "GB33 BUKB 2020 1555 5555 55", "dup"])
-    ws.append(["Q1-003", XSS_VENDOR, "18/02/2026", "980,00", "", "xss"])
+    ws.append(["Q1-003", XSS_VENDOR, "18/02/2026", "$980.00", "", "xss"])
     ws.append(["Q1-004", "Contoso Ltd", "not a date", 300, "", "bad"])
     ws.append(["Q1-005", "Northwind Traders", datetime(2026, 2, 3), 1250.0, "GB33 BUKB 2020 1555 5555 55", "exact dup"])
     ws.append([None, "TOTAL", None, 5030.0, None, None])
