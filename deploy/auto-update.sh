@@ -54,7 +54,7 @@ $COMPOSE exec -T backup bash /backup.sh once
 
 echo "pulling patched images and rebuilding the app"
 $COMPOSE pull db caddy backup
-$COMPOSE build --pull app
+$COMPOSE build --pull admin   # the image the app uses too
 $COMPOSE up -d
 
 for _ in $(seq 1 30); do

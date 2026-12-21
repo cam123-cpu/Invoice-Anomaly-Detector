@@ -665,10 +665,13 @@ async function dashboardView() {
             r.weight.toFixed(2), r.weight < r.base_weight ? h("span", { class: "muted small" }, " ↓") : null))))))
       : h("p", { class: "muted" }, "As your team confirms or dismisses flags, this shows which checks are useful for your company. Checks that keep raising false alarms automatically count for less."));
 
+  const unchecked = s.not_checked
+    ? h("p", { class: "muted small" }, `${s.not_checked} invoice${s.not_checked === 1 ? " has" : "s have"} not been checked yet and can't be paid. Run detection first.`)
+    : null;
   const last = s.last_detection
     ? h("p", { class: "muted small" }, `Detection last ran ${fmtDate(s.last_detection.at)} by ${s.last_detection.username}: ${s.last_detection.detail}.`)
     : h("p", { class: "muted small" }, "Detection hasn't run yet.");
-  return h("div", {}, head, kpis, payments, h("div", { class: "grid grid-2" }, reasons, perf), spacer(12), last);
+  return h("div", {}, head, unchecked, kpis, payments, h("div", { class: "grid grid-2" }, reasons, perf), spacer(12), last);
 }
 
 /* ------------------------------------------------------------ review queue */
@@ -852,6 +855,7 @@ async function reviewView() {
     try {
       const r = await api("POST", "/detect");
       toast(`Checked ${whole.format(r.invoices_checked)} invoices, ${whole.format(r.invoices_flagged)} flagged`);
+      if ((r.checks_not_run || []).length) toast("Some checks could not run on this ledger, so it is not fully checked. The activity log says which.", true);
       await refreshCount();
       render();
     } catch (err) { toast(err.message, true); runBtn.disabled = false; }
@@ -968,8 +972,10 @@ async function uploadView() {
     let saved = null;
     try { saved = JSON.parse(store.get(memoryKey, true) || "null"); } catch { saved = null; }
     const mapping = Object.assign({}, info.mapping, saved && saved.mapping);
-    let dateOrder = (saved && saved.date_order) || info.date_order;
-    let decimalStyle = (saved && saved.decimal_style) || info.decimal_style;
+    // Last time's choice only settles what this file leaves open; it never overrules what the file proves.
+    let dateOrder = (info.date_order_ambiguous && saved && saved.date_order) || info.date_order;
+    let decimalStyle = (info.decimal_style_ambiguous && saved && saved.decimal_style) || info.decimal_style;
+    let styleChosen = false;
 
     const err = h("div", { class: "error-box hidden", role: "alert" });
     const previewTable = h("div", { class: "table-wrap" });
@@ -992,7 +998,7 @@ async function uploadView() {
       h("option", { value: "MDY" }, "Month first: 03/05/2026 is March 5"),
       h("option", { value: "DMY" }, "Day first: 03/05/2026 is 3 May"));
     orderSel.value = dateOrder;
-    const decimalSel = h("select", { id: "decimal-style", onchange: () => { decimalStyle = decimalSel.value; } },
+    const decimalSel = h("select", { id: "decimal-style", onchange: () => { decimalStyle = decimalSel.value; styleChosen = true; } },
       h("option", { value: "point" }, "Decimal point: 1,234.50"),
       h("option", { value: "comma" }, "Decimal comma: 1.234,50"));
     decimalSel.value = decimalStyle;
@@ -1011,7 +1017,8 @@ async function uploadView() {
       go.textContent = "Importing…";
       try {
         const request = { filename, content_base64: content, sheet: info.sheet, mapping, date_order: dateOrder,
-          decimal_style: decimalStyle };
+          // The guess came from the suggested amount column; for another one, let the server work it out.
+          decimal_style: styleChosen || mapping.amount === info.mapping.amount ? decimalStyle : null };
         const result = await api("POST", "/import", { ...request, run_detection: detect.checked });
         store.set(memoryKey, JSON.stringify({ mapping, date_order: dateOrder, decimal_style: decimalStyle }), true);
         await refreshCount();
@@ -1041,10 +1048,12 @@ async function uploadView() {
         h("div", { class: "map-grid" }, selects,
           h("label", { class: "field", for: "date-order" }, "Date format", orderSel),
           h("label", { class: "field", for: "decimal-style" }, "Number format", decimalSel)),
-        info.date_order_ambiguous && !saved ? h("div", { class: "note", role: "note" },
-          "Dates like 03/05/2026 could mean March 5 or 3 May, and nothing in this file settles it. Check the date format above.") : null,
-        info.decimal_style_ambiguous && !(saved && saved.decimal_style) ? h("div", { class: "note", role: "note", id: "decimal-note" },
-          "Amounts like 1.250 could mean one thousand two hundred and fifty or 1.25, and nothing in this file settles it. Check the number format above.") : null),
+        info.date_order_ambiguous ? h("div", { class: "note", role: "note" },
+          "Dates like 03/05/2026 could mean March 5 or 3 May, and nothing in this file settles it. "
+          + (saved && saved.date_order ? "Your choice from last time is filled in. " : "") + "Check the date format above.") : null,
+        info.decimal_style_ambiguous ? h("div", { class: "note", role: "note", id: "decimal-note" },
+          "Amounts like 1.250 could mean one thousand two hundred and fifty or 1.25, and nothing in this file settles it. "
+          + (saved && saved.decimal_style ? "Your choice from last time is filled in. " : "") + "Check the number format above.") : null),
       spacer(16), h("h2", {}, "First rows of your file"), previewTable, spacer(16),
       err, spacer(8),
       h("div", { class: "row" },

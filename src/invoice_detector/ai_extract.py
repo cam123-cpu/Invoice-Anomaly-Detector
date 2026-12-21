@@ -47,6 +47,8 @@ TOOL = {
             "amount_already_paid": NUMBER,
             "line_items_total": {**NUMBER, "description": "The sum of the line-item amounts as printed."},
             "customer_name": {"type": ["string", "null"], "description": "Who the invoice is addressed to."},
+            "document_type": {"type": ["string", "null"],
+                              "description": "\"credit_note\" if this is a credit note or credit memo, else \"invoice\"."},
             "uncertain_fields": {"type": "array", "items": {"type": "string"},
                                  "description": "Names of any fields above you could not read with confidence."},
         },
@@ -94,10 +96,29 @@ def request_body(kind: str, data: bytes, text: str | None, company: str | None, 
     }
 
 
+def _plain(answer: dict) -> dict:
+    """The form with every value of the type the form asks for. An answer can be shaped by the
+    invoice it was read from, so anything else is dropped rather than trusted or crashed on."""
+    out: dict = {"uncertain_fields": []}
+    for key, spec in TOOL["input_schema"]["properties"].items():
+        value = answer.get(key)
+        if key == "uncertain_fields":
+            out[key] = [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+        elif isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        else:
+            out[key] = value if "number" in spec["type"] else str(value)[:500]
+    return out
+
+
 def to_extraction(answer: dict) -> Extraction:
     """Claude's form, checked field by field like anything read locally."""
+    answer = _plain(answer)
     ex = Extraction(method="Claude (AI reading)")
-    unsure = set(answer.get("uncertain_fields") or [])
+    if answer.get("document_type") == "credit_note":
+        ex.kind = "credit"
+        answer = {k: abs(v) if isinstance(v, (int, float)) else v for k, v in answer.items()}   # often printed negative
+    unsure = set(answer["uncertain_fields"])
     names = {"invoice_number": "id", "vendor_name": "vendor", "invoice_date": "date",
              "total_amount": "amount", "bank_account": "bank_account"}
     for key, f in names.items():
@@ -124,8 +145,9 @@ def to_extraction(answer: dict) -> Extraction:
         value = money(answer.get(key)) if answer.get(key) is not None else None
         if value is not None:
             ex.totals[t] = value
-    ex.customer = (answer.get("customer_name") or None)
-    ex.currency = (answer.get("currency") or None)
+    ex.customer = (answer.get("customer_name") or "").strip()[:120] or None
+    currency = (answer.get("currency") or "").strip().upper()
+    ex.currency = currency if len(currency) == 3 and currency.isalpha() else None
     payee = (answer.get("payee_name") or "").strip()
     if payee and ex.fields.get("vendor") and payee.lower() != str(ex.fields["vendor"]).lower():
         ex.warnings.append(f"Payment is to be made to \"{payee}\", not to {ex.fields['vendor']}. "
@@ -146,9 +168,11 @@ def extract_with_claude(kind: str, data: bytes, text: str | None, company: str |
         raise AIError(f"The AI service refused the request (HTTP {exc.code}).") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise AIError("The AI service couldn't be reached.") from None
-    blocks = response.get("content") or []
-    answer = next((b.get("input") for b in blocks if b.get("type") == "tool_use"
-                   and b.get("name") == TOOL["name"]), None)
+    except ValueError:
+        raise AIError("The AI service's answer couldn't be understood.") from None
+    blocks = response.get("content") if isinstance(response, dict) else None
+    answer = next((b.get("input") for b in (blocks if isinstance(blocks, list) else ()) if isinstance(b, dict)
+                   and b.get("type") == "tool_use" and b.get("name") == TOOL["name"]), None)
     if not isinstance(answer, dict):
         raise AIError("The AI service didn't return the invoice fields.")
     return to_extraction(answer)
@@ -160,8 +184,14 @@ def merge(local: Extraction | None, ai: Extraction) -> Extraction:
         return ai
     out = Extraction(fields=dict(local.fields), confidence=dict(local.confidence), source=dict(local.source),
                      totals=dict(local.totals) or dict(ai.totals), customer=local.customer or ai.customer,
-                     currency=local.currency or ai.currency, method=f"{local.method} + Claude", pages=local.pages)
+                     currency=local.currency or ai.currency, method=f"{local.method} + Claude", pages=local.pages,
+                     # A credit note stays one: as an invoice, money owed to you would become money to pay.
+                     kind="credit" if "credit" in (local.kind, ai.kind) else "invoice",
+                     candidates=dict(local.candidates), learned=dict(local.learned))
     out.warnings = [w for w in local.warnings if not w.startswith("Couldn't find")]
+    if ai.kind == "credit" and local.kind != "credit":
+        out.warnings.insert(0, "The AI reading says this is a credit note, which reduces what you owe. "
+                               "Check the type before importing it.")
     for f, value in ai.fields.items():
         mine = local.fields.get(f)
         if mine is None or local.confidence.get(f, 0) < 0.6:

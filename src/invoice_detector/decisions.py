@@ -50,6 +50,12 @@ RULE_FIX = {
     "invalid_bank_account": ("hold",
                              "The IBAN's check digits are wrong, so it was mistyped or altered. Get the correct "
                              "bank details from the vendor, on a phone number you already had, before paying."),
+    "no_bank_account": ("hold",
+                        "Pay only to the account already on the vendor's record. If anyone sends new bank "
+                        "details for this invoice, call the vendor on a phone number you already had."),
+    "not_checked": ("hold",
+                    "A check could not be completed for this invoice. Compare it with the vendor's other "
+                    "invoices by hand before paying."),
     "new_vendor_large": ("hold",
                          "Verify the new vendor before paying: company registration, a signed order or "
                          "contract, and a known contact."),

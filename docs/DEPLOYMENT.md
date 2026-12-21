@@ -82,7 +82,8 @@ What runs:
 | Service | Image | Job |
 |---|---|---|
 | `caddy` | `caddy:2` | HTTPS on 443, gets and renews a Let's Encrypt certificate automatically, redirects HTTP to HTTPS |
-| `app` | built from `Dockerfile` | On start, runs `migrate` (tables, row-level security, key check), then serves on port 8000, reachable only by Caddy |
+| `admin` | built from `Dockerfile` | On every start, runs `migrate` once (tables, row-level security, key check) with the database owner's login, then exits |
+| `app` | the same image | Serves on port 8000, reachable only by Caddy. Never holds the owner's login |
 | `db` | `postgres:16` | The data, on the `db-data` volume; not exposed outside the server |
 | `backup` | `postgres:16` | `pg_dump` every 24 hours into `./backups/`, keeps 14 days |
 
@@ -93,7 +94,7 @@ domain from then on, and redirects any plain-HTTP request it receives to HTTPS
 ### 3. First company and administrator
 
 ```bash
-C="docker compose -f docker-compose.prod.yml exec app python -m invoice_detector.cli"
+C="docker compose -f docker-compose.prod.yml run --rm admin"
 $C create-org "Your Company"
 $C create-user "Your Company" you@yourcompany.com admin     # asks for a password
 ```
@@ -107,10 +108,10 @@ and add the rest of the team.
 
 ```bash
 git pull
-docker compose -f docker-compose.prod.yml up -d --build app
+docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-The app runs `migrate` on start; it only adds what is missing, so it is safe to run every time.
+The `admin` service runs `migrate` before the app starts; it only adds what is missing, so it is safe to run every time.
 
 **Upgrading to the version that ignores punctuation in bank account numbers.** Bank accounts
 are matched by a keyed fingerprint ("blind index"). Older versions kept dashes, dots and
@@ -118,9 +119,9 @@ slashes in it, so `GB33-BUKB-2020-1555-5555-55` and `GB33BUKB20201555555555` cou
 accounts. `migrate` rebuilds every stored fingerprint once (it records that it has, and
 skips the work after that). It decrypts each account to do so, so it needs the same
 `ENCRYPTION_KEYS` and `INDEX_KEY` as the running app, plus `DATABASE_ADMIN_URL`; on option
-A the app container already has all three. Until it has run, the app logs a warning on
+A the `admin` service already has all three. Until it has run, the app logs a warning on
 start and detection compares accounts the old way. You can run it on its own with
-`python -m invoice_detector.cli reindex-bank-accounts`. Expect flags on the first detection
+`docker compose -f docker-compose.prod.yml run --rm admin reindex-bank-accounts`. Expect flags on the first detection
 run afterwards: accounts that were really shared, or IBANs whose check digits are wrong
 (`invalid_bank_account`), become visible.
 
@@ -282,7 +283,7 @@ Useful commands:
 D="docker compose -f docker-compose.prod.yml"
 $D exec backup bash /backup.sh once                                   # back up now
 $D exec backup bash /backup.sh restore /backups/invoices-<time>.dump  # restore
-$D exec app python -m invoice_detector.cli migrate                    # always after a restore
+$D run --rm admin migrate                                             # always after a restore
 ```
 
 `migrate` after a restore puts back the `invoice_app` permissions and row-level-security

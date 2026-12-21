@@ -183,12 +183,16 @@ jobs:
       - name: No secret is visible in the app's environment
         run: |
           ! $COMPOSE exec -T app env | grep -E '^(SECRET_KEY|ENCRYPTION_KEYS|INDEX_KEY|DATABASE_URL)='
+      - name: The web app does not hold the database owner's login
+        run: |
+          $COMPOSE exec -T app ls /run/secrets
+          ! $COMPOSE exec -T app sh -c 'ls /run/secrets; env' | grep -iE 'admin_url|app_db_password|postgres_password'
       - name: Create a company and sign in
         run: |
-          $COMPOSE exec -T app python -m invoice_detector.cli create-org "CI Company"
-          $COMPOSE exec -T app python -m invoice_detector.cli seed "CI Company"
+          $COMPOSE run --rm -T admin create-org "CI Company"
+          $COMPOSE run --rm -T admin seed "CI Company"
           printf 'ci-password-123456\nci-password-123456\n' | \
-            $COMPOSE exec -T app python -m invoice_detector.cli create-user "CI Company" ci.admin admin
+            $COMPOSE run --rm -T admin create-user "CI Company" ci.admin admin
           curl -skf https://localhost/login -H 'content-type: application/json' \
             -d '{"username":"ci.admin","password":"ci-password-123456"}' | grep -q access_token
       - name: Scale to three copies; they share one set of rate limits
@@ -227,8 +231,8 @@ jobs:
           file=$(ls backups/*.dump | tail -1)
           $COMPOSE exec -T db psql -U postgres -d invoices -c "TRUNCATE invoices CASCADE"
           $COMPOSE exec -T backup bash /backup.sh restore "/backups/$(basename "$file")"
-          $COMPOSE exec -T app python -m invoice_detector.cli migrate
-          $COMPOSE exec -T app python -m invoice_detector.cli detect "CI Company" | tee detect.txt
+          $COMPOSE run --rm -T admin migrate
+          $COMPOSE run --rm -T admin detect "CI Company" | tee detect.txt
           grep -q 'INV-' detect.txt
       - name: Logs
         if: failure()

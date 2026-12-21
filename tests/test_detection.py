@@ -78,10 +78,13 @@ class RuleTests(unittest.TestCase):
         resubmitted = monthly + [inv("again", amount=2400.0, date="2026-03-09")]
         self.assertEqual([a.invoice_id for a in find_near_duplicates(resubmitted)], ["again"])
 
-    def test_bank_account_change_needs_history_and_flags_first_use_only(self):
+    def test_bank_account_change_needs_history_and_flags_every_unpaid_use(self):
+        """This test used to demand that only the FIRST invoice to a new account is flagged.
+        That was the hole (EV-1): with the first one confirmed as fraud, the second to the
+        same account was ready to pay."""
         usual = [inv(i, date=f"2026-01-{i + 5:02d}", bank="A") for i in range(4)]
         new = [inv("n1", date="2026-02-01", bank="B"), inv("n2", date="2026-02-08", bank="B")]
-        self.assertEqual([a.invoice_id for a in find_bank_account_changes(usual + new)], ["n1"])
+        self.assertEqual([a.invoice_id for a in find_bank_account_changes(usual + new)], ["n1", "n2"])
         self.assertEqual(find_bank_account_changes(usual[:2] + new), [])  # too little history
 
     def test_split_invoices_respect_window_and_threshold(self):
@@ -514,7 +517,7 @@ class CloseAmountTests(unittest.TestCase):
         ids = [a.invoice_id for a in find_near_duplicates(exact_and_close)]
         self.assertEqual(sorted(ids), ["AC-105B", "AC-105C"])
         crowd = [inv(f"C{i}", "Crowd", 100.0 + (i % 50) / 100, "2026-01-05") for i in range(3000)]
-        with mock.patch.object(detection, "CLOSE_AMOUNT_BUDGET", 10_000):
+        with mock.patch.object(detection, "VENDOR_COMPARE_BUDGET", 10_000):
             import time
             start = time.perf_counter()
             find_near_duplicates(crowd)

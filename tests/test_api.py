@@ -144,6 +144,24 @@ class ApiTests(DbTestCase):
         for expected in ("login", "invoices_imported", "detection_run", "invoice_reviewed"):
             self.assertIn(expected, actions)
 
+    def test_single_invoices_detection_runs_and_missing_checks_leave_a_trace(self):
+        import sys
+        from unittest import mock
+        admin = self.auth("alice", PW_A)
+        self.client.post("/invoices", json=self.invoice(), headers=admin)
+        self.assertEqual(self.client.post("/detect", headers=admin).json()["checks_not_run"], [])
+        with mock.patch.dict(sys.modules, {"sklearn.ensemble": None}):
+            self.assertEqual(self.client.post("/detect", headers=admin).json()["checks_not_run"], ["ml_outlier"])
+        log = self.client.get("/audit", headers=admin).json()
+        self.assertTrue(any(e["action"] == "invoice_added" and self.invoice()["id"] in e["detail"] for e in log))
+        self.assertTrue(any(e["action"] == "detection_run" and "NOT RUN" in e["detail"] for e in log))
+
+    def test_detection_runs_are_limited_per_company(self):
+        alice, bob = self.auth("alice", PW_A), self.auth("bob", PW_B)
+        codes = [self.client.post("/detect", headers=alice).status_code for _ in range(121)]
+        self.assertEqual((codes[119], codes[120]), (200, 429))
+        self.assertEqual(self.client.post("/detect", headers=bob).status_code, 200)
+
     def test_company_threshold_changes_detection(self):
         admin = self.auth("alice", PW_A)
         self.client.post("/invoices", json=self.invoice(amount=480.0), headers=admin)

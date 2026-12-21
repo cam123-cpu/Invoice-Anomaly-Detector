@@ -249,6 +249,14 @@ class SaveFlagsTests(DbTestCase):
                   Anomaly("I3", "split_invoice", "medium", "s")]
         self.app.save_flags(self.a, second)
         self.assertEqual(stored(), [("I0", "duplicate", "d"), ("I2", "weekend_invoice", "w2"), ("I3", "split_invoice", "s")])
+        # A medium or high flag nobody has reviewed stays, marked, however often detection runs again.
+        for _ in range(2):
+            self.app.save_flags(self.a, second[:2])
+        kept = {r: d for _i, r, d in stored()}
+        self.assertEqual(kept["split_invoice"].count("kept until someone reviews it"), 1)
+        self.app.set_review(self.a, "I3", "dismissed", "alice")
+        self.app.save_flags(self.a, second[:2])
+        self.assertNotIn("split_invoice", {r for _i, r, _d in stored()})   # reviewed: free to go
         self.assertEqual(self.app.list_anomalies(self.b, None), [])
 
 

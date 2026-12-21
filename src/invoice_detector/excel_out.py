@@ -14,6 +14,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from .documents import _guard_ranges
 from .decisions import DECISION_TEXT, fix_steps, payment_decision
 from .detection import RULE_INFO
 from .importer import Table
@@ -146,6 +147,7 @@ def annotate(filename: str, data: bytes, table: Table, lines: dict[str, int], er
     lower = filename.lower()
     macro = lower.endswith(".xlsm")
     if lower.endswith((".xlsx", ".xlsm")):
+        _guard_ranges()   # merged ranges and links are expanded cell by cell: cap them first
         wb = load_workbook(io.BytesIO(data), keep_vba=macro)
         ws = wb[table.sheet]
     else:  # CSV: rebuild it as a worksheet first
@@ -193,7 +195,7 @@ def annotate(filename: str, data: bytes, table: Table, lines: dict[str, int], er
             steps += f" Reviewer note: {item['note']}"
         put(ws, line, col + 5, steps, alignment=WRAP)
 
-    flagged = sorted((queue[i] for i in lines if i in queue), key=lambda x: (-x["risk"], x["invoice_id"]))
+    flagged = sorted((queue[i] for i in lines if i in queue and not queue[i].get("unchecked")), key=lambda x: (-x["risk"], x["invoice_id"]))
     _flagged_sheet(wb, flagged)
     _about_sheet(wb, company, [("Source file", filename), ("Sheet", table.sheet or "CSV"),
                                ("Invoices checked", str(len(lines))), ("Flagged", str(len(flagged))),
@@ -250,7 +252,7 @@ def payment_file(invoices: list[dict], queue: dict[str, dict], company: str,
     put(summary, 2, 1, "Created " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
     _header_row(summary, 4, ["Decision", "Invoices", "Amount", "Meaning"])
     meaning = {"pay": "No problems found, or flags dismissed as false alarms. Safe to pay.",
-               "review": "Flagged but not reviewed yet. Review in the app before paying.",
+               "review": "Flagged but not reviewed yet, or not checked yet. Review in the app before paying.",
                "hold": "Confirmed problem. Check it (see What to do) before paying.",
                "do_not_pay": "Confirmed problem such as a duplicate. Do not pay."}
     for r, d in enumerate(("pay", "review", "hold", "do_not_pay"), start=5):

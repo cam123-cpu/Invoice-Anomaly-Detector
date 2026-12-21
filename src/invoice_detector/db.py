@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from .config import Settings
+from .controls import needs_second_approval
 from .crypto import Vault
 from .detection import Anomaly, Invoice
 from .decisions import ACTIONS, deciding_rule, suggested_action
@@ -55,6 +56,7 @@ class KeyMismatch(RuntimeError):
     """The encryption keys in the settings are not the ones this database was written with."""
 
 
+KEPT_FLAG = " (a later run no longer finds this; kept until someone reviews it)"
 SSO_ONLY = "!sso"  # stored instead of a password hash: this user signs in with single sign-on only
 SECURITY_FIELDS = ("totp_secret", "totp_enabled", "totp_last_step", "recovery_codes")
 
@@ -524,12 +526,27 @@ class Database:
     def detection_inputs(self, org_id: str) -> list[Invoice]:
         with self._tx(org_id) as run:
             rows = run("SELECT i.id, i.vendor, i.amount, i.invoice_date, i.bank_idx, d.totals_issue, i.kind, i.reference, "
-                       "p.paid_at, i.bank_check FROM invoices i "
+                       "p.paid_at, i.bank_check, r.verdict, r.deciding_rule, r.approved_by, o.approval_threshold "
+                       "FROM invoices i JOIN orgs o ON o.id = i.org_id "
+                       "LEFT JOIN reviews r ON r.org_id = i.org_id AND r.invoice_id = i.id "
                        "LEFT JOIN documents d ON d.org_id = i.org_id AND d.invoice_id = i.id "
                        "LEFT JOIN payments p ON p.org_id = i.org_id AND p.invoice_id = i.id "
                        "WHERE i.org_id = ?", (org_id,))
+        reviewers = self.count_reviewers(org_id)
+
+        def bank_review(r: dict) -> str | None:
+            """What people decided about this invoice's bank account, if that is what they decided."""
+            if r["deciding_rule"] != "bank_account_change":
+                return None
+            if r["verdict"] == "confirmed":
+                return "fraud"
+            waiting = needs_second_approval(r["amount"], r["kind"], r["approval_threshold"], r["verdict"], "pay",
+                                            reviewers) and not r["approved_by"]
+            return None if waiting else "ok"
+
         return [Invoice(r["id"], r["vendor"], r["amount"], r["invoice_date"], r["bank_idx"], r["totals_issue"],
-                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None, r["bank_check"]) for r in rows]
+                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None, r["bank_check"], bank_review(r))
+                for r in rows]
 
     # ----- bank account indexes -----
     def bank_index_current(self) -> bool:
@@ -640,8 +657,16 @@ class Database:
         return {"documents": len(rows), "fields_corrected": corrected, "by_method": by_method}
 
     # ----- flags -----
-    def save_flags(self, org_id: str, anomalies: list[Anomaly]) -> None:
-        """Make the stored flags exactly `anomalies` (the first one per invoice and rule).
+    def save_flags(self, org_id: str, anomalies: list[Anomaly], checked=()) -> None:
+        """Make the stored flags exactly `anomalies` (the first one per invoice and rule), and
+        record `checked`: the ids of every invoice that detection run looked at. An invoice
+        that isn't recorded counts as unchecked, and is never ready to pay.
+
+        A medium or high flag on an unpaid invoice stays until a person reviews it, even when
+        a later run no longer finds it: otherwise a fraudster could add invoices until their
+        bank account looks like the vendor's usual one, and the earlier flags would lift
+        themselves. Low flags and the machine-learning one come and go with the ledger.
+        (Measured on clean ledgers: 8.1% of unpaid invoices held instead of 7.4%.)
 
         Only the differences are written: a detection run over a large ledger usually finds
         what the last one found, and rewriting every flag held the database (and so every
@@ -656,6 +681,15 @@ class Database:
                 run("SELECT pg_advisory_xact_lock(hashtext(?))", ("flags:" + org_id,))
             current = {(r["invoice_id"], r["rule"]): (r["severity"], r["detail"]) for r in
                        run("SELECT invoice_id, rule, severity, detail FROM anomalies WHERE org_id = ?", (org_id,))}
+            gone = {key: value for key, value in current.items() if key not in wanted
+                    and value[0] != "low" and key[1] != "ml_outlier"}
+            if gone:
+                paid = {r["invoice_id"] for r in run("SELECT invoice_id FROM payments WHERE org_id = ?", (org_id,))}
+                seen = {r["invoice_id"]: set((r["rules"] or "").split(",")) for r in
+                        run("SELECT invoice_id, rules FROM reviews WHERE org_id = ?", (org_id,))}
+                for (inv, rule), (severity, detail) in gone.items():
+                    if inv not in paid and rule not in seen.get(inv, ()):
+                        wanted[(inv, rule)] = (severity, detail if detail.endswith(KEPT_FLAG) else detail + KEPT_FLAG)
             stale = [(org_id, inv, rule) for (inv, rule), value in current.items() if wanted.get((inv, rule)) != value]
             fresh = [(org_id, inv, rule, sev, detail) for (inv, rule), (sev, detail) in wanted.items()
                      if current.get((inv, rule)) != (sev, detail)]
@@ -665,6 +699,24 @@ class Database:
             if fresh:
                 cur.executemany(mark("INSERT INTO anomalies (org_id, invoice_id, rule, severity, detail) "
                                      "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"), fresh)
+            checked = set(checked)
+            if checked:
+                known = {r["invoice_id"] for r in
+                         run("SELECT invoice_id FROM checked_invoices WHERE org_id = ?", (org_id,))}
+                now = _now()
+                new = [(org_id, i, now) for i in checked - known]
+                if new:
+                    cur.executemany(mark("INSERT INTO checked_invoices (org_id, invoice_id, checked_at) "
+                                         "VALUES (?, ?, ?) ON CONFLICT DO NOTHING"), new)
+
+    def unchecked_invoices(self, org_id: str) -> set[str]:
+        """Unpaid invoices no detection run has looked at yet."""
+        with self._tx(org_id) as run:
+            return {r["id"] for r in run(
+                "SELECT i.id FROM invoices i "
+                "LEFT JOIN checked_invoices c ON c.org_id = i.org_id AND c.invoice_id = i.id "
+                "LEFT JOIN payments p ON p.org_id = i.org_id AND p.invoice_id = i.id "
+                "WHERE i.org_id = ? AND c.invoice_id IS NULL AND p.invoice_id IS NULL", (org_id,))}
 
     def list_anomalies(self, org_id: str, limit: int | None = 200) -> list[dict]:
         """Flags for this company, highest severity first.

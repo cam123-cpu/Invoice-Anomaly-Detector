@@ -216,7 +216,7 @@ def _detect(company: str) -> int:
         cfg = replace(DEFAULT_CONFIG, approval_threshold=db.get_org(org_id)["approval_threshold"])
         invoices = db.detection_inputs(org_id)
         found = detect(invoices, cfg)
-        db.save_flags(org_id, found)
+        db.save_flags(org_id, found, checked=[i.id for i in invoices])
         queue = review_queue(found, learned_weights(db.feedback_counts(org_id)))
     print(f"{company}: checked {len(invoices)} invoices, {len(queue)} flagged for review.\n")
     for item in queue[:25]:

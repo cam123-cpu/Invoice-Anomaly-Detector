@@ -27,6 +27,6 @@ case "${1:-loop}" in
   restore)
     file="${2:?usage: backup.sh restore /backups/FILE.dump}"
     pg_restore --clean --if-exists --no-owner --no-privileges -h "$HOST" -U "$USER_" -d "$DB" "$file"
-    echo "restored $file; now run: docker compose -f docker-compose.prod.yml exec app python -m invoice_detector.cli migrate" ;;
+    echo "restored $file; now run: docker compose -f docker-compose.prod.yml run --rm admin migrate" ;;
   *) echo "usage: backup.sh once|loop|restore FILE" >&2; exit 1 ;;
 esac

@@ -5,10 +5,12 @@ don't anticipate. Output is a ranked list of signals for HUMAN review, not proof
 """
 import math
 import re
+from bisect import bisect_left, bisect_right, insort
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date as Date
 from difflib import SequenceMatcher
+from itertools import combinations
 from statistics import median
 
 from .textnorm import mixed_script_words, skeleton, spelling
@@ -26,6 +28,7 @@ class Invoice:
     reference: str | None = None     # on a credit note: the invoice number it says it applies to
     paid: str | None = None          # date it was marked paid, if it has been
     bank_issue: str | None = None    # what is wrong with the bank account as written (a bad IBAN check)
+    bank_review: str | None = None   # a person's verdict on this invoice's bank account: "ok" or "fraud"
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,8 @@ RULE_WEIGHT = {
     "confusable_vendor_name": 0.75,
     "mixed_script_name": 0.50,
     "invalid_bank_account": 0.45,
+    "no_bank_account": 0.35,
+    "not_checked": 0.35,
     "new_vendor_large": 0.40,
     "ml_outlier": 0.35,
     "below_threshold": 0.20,
@@ -89,7 +94,7 @@ RULE_WEIGHT = {
 # Plain-English name and explanation of each rule, for people (web app, Excel output).
 RULE_INFO = {
     "duplicate": ("Duplicate", "Same vendor, amount and date as an earlier invoice"),
-    "bank_account_change": ("New bank account", "First payment to a different bank account for an established vendor"),
+    "bank_account_change": ("New bank account", "Goes to a bank account this established vendor has never been paid on"),
     "shared_bank_account": ("Shared bank account", "The same bank account is used by another vendor"),
     "amount_outlier": ("Unusual amount", "Far above this vendor's normal invoice amount"),
     "split_invoice": ("Possible split", "Several invoices in a few days that together pass the approval limit"),
@@ -99,7 +104,9 @@ RULE_INFO = {
                                "Vendor name looks exactly like an existing vendor's but uses different characters"),
     "mixed_script_name": ("Mixed alphabets", "Vendor name mixes letters from different alphabets in one word"),
     "invalid_bank_account": ("Bad IBAN", "The bank account is written as an IBAN but its check digits are wrong"),
-    "new_vendor_large": ("Large first invoice", "Large invoice from a vendor with almost no history"),
+    "no_bank_account": ("No bank account", "This vendor's invoices always show a bank account, and this one doesn't"),
+    "not_checked": ("Not fully checked", "A check could not be completed for this invoice, so look at it by hand"),
+    "new_vendor_large": ("Large invoice, little history", "Large invoice from a vendor with little history"),
     "ml_outlier": ("Unusual pattern", "Statistical model found an unusual mix of amount, timing and vendor history"),
     "below_threshold": ("Just under limit", "Amount is just below the approval threshold"),
     "round_amount": ("Round amount", "Suspiciously round figure"),
@@ -148,21 +155,31 @@ def _by_vendor(invoices: list[Invoice]) -> dict[str, list[Invoice]]:
     return groups
 
 
-def _robust_log_z(amount: float, log_amounts: list[float]) -> float:
-    """Robust z-score of log(amount) against a vendor's history (median / MAD).
-    The MAD is floored at 5% so very consistent vendors don't trigger on tiny changes,
+def _original_first(inv: Invoice) -> tuple:
+    """Sort order for "which of these is the original?". The one that was paid is, whatever
+    the dates and numbers say: both are chosen by whoever sends the copy."""
+    return (inv.paid is None, inv.date, inv.id)
+
+
+def _log_scale(log_amounts: list[float]) -> tuple[float, float]:
+    """Median and MAD of a vendor's log amounts, for the robust z-score below. The MAD is floored at 5% so very consistent vendors don't trigger on tiny changes,
     and one huge invoice can't hide itself by inflating the baseline."""
     med = median(log_amounts)
-    mad = max(median(abs(x - med) for x in log_amounts), 0.05)
+    return med, max(median(abs(x - med) for x in log_amounts), 0.05)
+
+
+def _robust_log_z(amount: float, scale: tuple[float, float]) -> float:
+    """Robust z-score of log(amount) against a vendor's history."""
+    med, mad = scale
     return 0.6745 * (math.log(amount) - med) / mad
 
 
 # ---------------------------------------------------------------- rules
 def find_duplicates(invoices: list[Invoice]) -> list[Anomaly]:
-    """Same vendor + amount + date as an earlier invoice."""
+    """Same vendor + amount + date as another invoice. The paid one is the original."""
     seen: dict[tuple, Invoice] = {}
     out = []
-    for inv in sorted(invoices, key=lambda i: (i.date, i.id)):
+    for inv in sorted(invoices, key=_original_first):
         key = (_vendor_key(inv.vendor), _cents(inv.amount), inv.date)
         if key in seen:
             out.append(Anomaly(inv.id, "duplicate", "high", f"duplicate of {seen[key].id}{_paid_note(seen[key])}"))
@@ -175,54 +192,71 @@ def _paid_note(inv: Invoice) -> str:
     return f", which was already paid on {inv.paid}" if inv.paid else ""
 
 
-def find_near_duplicates(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[Anomaly]:
+def find_near_duplicates(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG,
+                         incomplete: dict[str, str] | None = None) -> list[Anomaly]:
     """Same vendor + amount a few days apart (a re-submitted invoice with a new date).
-    Monthly fixed-price subscriptions are further apart than the window, so they pass."""
+    Monthly fixed-price subscriptions are further apart than the window, so they pass.
+
+    Two passes: the exact amount inside the window (or off a fixed fee's schedule), then almost
+    the same amount (_close_amount_copies). At most one flag per invoice.
+
+    Known gap: a copy sent weeks later under a new number, from a vendor without a schedule,
+    is not flagged. A rule for it held 2.9% more of the genuine unpaid invoices when measured.
+    `incomplete` collects {invoice id: why} for invoices a pass could not finish."""
     groups: dict[tuple, list[Invoice]] = defaultdict(list)
     for inv in sorted(invoices, key=lambda i: (i.date, i.id)):
         groups[(_vendor_key(inv.vendor), _cents(inv.amount))].append(inv)
-    out = []
+    out: dict[str, Anomaly] = {}
+
+    def flag(cur: Invoice, original: Invoice, detail: str) -> None:
+        # If only the later one was paid, the unpaid one is the copy, however early it is dated.
+        if cur.paid and not original.paid:
+            cur, original = original, cur
+        out.setdefault(cur.id, Anomaly(cur.id, "near_duplicate", "medium",
+                                       f"same vendor and amount as {original.id}, {detail}{_paid_note(original)}"))
+
     for group in groups.values():
         rhythm = _rhythm(group)
         on_grid: set[int] = set()
         if rhythm:
             start = _day(group[0])
-            slots: dict[int, list[tuple[int, int]]] = defaultdict(list)
+            slots: dict[int, list[tuple]] = defaultdict(list)
             for idx, inv in enumerate(group):
                 delta = (_day(inv) - start).days
                 slot = (delta + rhythm // 2) // rhythm
                 dist = abs(delta - slot * rhythm)
                 if slot >= 0 and dist <= 1:
-                    slots[slot].append((dist, idx))
+                    slots[slot].append((inv.paid is None, dist, inv.date, inv.id, idx))
                     on_grid.add(idx)
             for members in slots.values():
-                # The bill closest to the grid date is the scheduled one. Another bill in the
-                # same slot is a copy, even when it arrived a day earlier and would otherwise
-                # become the new "schedule".
-                members.sort(key=lambda t: (t[0], group[t[1]].date, group[t[1]].id))
-                keeper = group[members[0][1]]
-                for _, idx in members[1:]:
+                # The bill that was paid, or else the one closest to the grid date, is the
+                # scheduled one. Another bill in the same slot is a copy, even when it arrived
+                # a day earlier and would otherwise become the new "schedule".
+                members.sort()
+                keeper = group[members[0][-1]]
+                for *_, idx in members[1:]:
                     cur = group[idx]
                     if cur.date == keeper.date:
                         continue
                     gap = abs((_day(cur) - _day(keeper)).days)
-                    out.append(Anomaly(cur.id, "near_duplicate", "medium",
-                                       f"same vendor and amount as {keeper.id}, {gap} day(s) from the "
-                                       f"regular billing date{_paid_note(keeper)}"))
+                    flag(cur, keeper, f"{gap} day(s) from the regular billing date")
+        # Between two scheduled bills there is nothing to pay, so on a schedule longer than the
+        # window an extra bill counts as a copy until most of the period has passed.
+        window = max(cfg.near_duplicate_days, int(0.75 * rhythm)) if rhythm else cfg.near_duplicate_days
         for idx in range(1, len(group)):
             if idx in on_grid:
                 continue
             prev, cur = group[idx - 1], group[idx]
             gap = (_day(cur) - _day(prev)).days
-            if 0 < gap <= cfg.near_duplicate_days:
-                out.append(Anomaly(cur.id, "near_duplicate", "medium",
-                                   f"same vendor and amount as {prev.id}, {gap} day(s) later{_paid_note(prev)}"))
-    flagged = {a.invoice_id for a in out}
-    return out + [a for a in _close_amount_copies(invoices, cfg) if a.invoice_id not in flagged]
+            if 0 < gap <= window:
+                flag(cur, prev, f"{gap} day(s) apart")
+    for a in _close_amount_copies(invoices, cfg, incomplete):
+        out.setdefault(a.invoice_id, a)
+    return list(out.values())
 
 
-CLOSE_AMOUNT_LOOKBACK = 200        # earlier invoices of the same vendor compared with each one
-CLOSE_AMOUNT_BUDGET = 2_000_000    # comparisons per run, whatever the data
+VENDOR_COMPARE_BUDGET = 100_000   # comparisons per vendor and check. Each vendor has its own, so a flood of
+                                  # invoices from one can't switch a check off for the others.
 
 
 def _close_amounts(a: Invoice, b: Invoice) -> bool:
@@ -252,28 +286,46 @@ def _similar_numbers(a: str, b: str) -> bool:
     return len(diff) == 1 and na is not None and nb is not None and abs(na - nb) >= 10
 
 
-def _close_amount_copies(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[Anomaly]:
+def _close_amount_copies(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG,
+                         incomplete: dict[str, str] | None = None) -> list[Anomaly]:
     """near_duplicate, second pass: the same bill sent again with the amount nudged by a cent
     or a rounding difference, so the exact checks miss it. Same vendor (look-alike spellings
-    included), amounts within 1% or 1.00, inside the near-duplicate window, and either on
-    the same day or with an invoice number that looks edited from the first one's."""
+    included), amounts within 1% or 1.00 (whichever is wider), inside the near-duplicate
+    window, and either on the same day or with an invoice number that looks edited from the
+    first one's.
+
+    The window is kept sorted by amount, so bills for other amounts cost nothing however many
+    there are. A vendor with hundreds of near-equal bills in ten days can still run out of
+    budget: its remaining invoices are then reported in `incomplete`, never silently passed."""
     out = []
-    budget = CLOSE_AMOUNT_BUDGET
     for group in _by_vendor(invoices).values():
+        budget = VENDOR_COMPARE_BUDGET
+        window: list[tuple[int, int]] = []   # (cents, position in group), by amount
+        oldest = 0
         for idx, cur in enumerate(group):
-            day = _day(cur)
-            for prev in reversed(group[max(0, idx - CLOSE_AMOUNT_LOOKBACK):idx]):
+            day, cents = _day(cur), _cents(cur.amount)
+            while (day - _day(group[oldest])).days > cfg.near_duplicate_days:
+                del window[bisect_left(window, (_cents(group[oldest].amount), oldest))]
+                oldest += 1
+            reach = max(100, round(0.0102 * cents))   # a little wide; _close_amounts decides
+            near = window[bisect_left(window, (cents - reach, -1)):bisect_right(window, (cents + reach, idx))]
+            insort(window, (cents, idx))
+            budget -= len(near)
+            if budget < 0:
+                if incomplete is not None:
+                    for inv in group[idx:]:
+                        incomplete.setdefault(inv.id, "this vendor has too many almost identical invoices to compare "
+                                                      "them all for near-duplicates")
+                break
+            for _, pos in sorted(near, key=lambda e: -e[1]):
+                prev = group[pos]
                 gap = (day - _day(prev)).days
-                if gap > cfg.near_duplicate_days:
-                    break      # sorted by date: every earlier one is further away still
-                budget -= 1
-                if budget < 0:
-                    return out
                 if _close_amounts(prev, cur) and (gap == 0 or _similar_numbers(prev.id, cur.id)):
-                    when = "the same day" if gap == 0 else f"{gap} day(s) later"
-                    out.append(Anomaly(cur.id, "near_duplicate", "medium",
-                                       f"almost the same amount as {prev.id} ({cur.amount:,.2f} vs "
-                                       f"{prev.amount:,.2f}) from the same vendor, {when}{_paid_note(prev)}"))
+                    copy, original = (prev, cur) if cur.paid and not prev.paid else (cur, prev)
+                    when = "the same day" if gap == 0 else f"{gap} day(s) apart"
+                    out.append(Anomaly(copy.id, "near_duplicate", "medium",
+                                       f"almost the same amount as {original.id} ({copy.amount:,.2f} vs "
+                                       f"{original.amount:,.2f}) from the same vendor, {when}{_paid_note(original)}"))
                     break
     return out
 
@@ -284,21 +336,25 @@ def _rhythm(group: list[Invoice]) -> int | None:
     A weekly fee lands on a calendar grid: first date + 7, 14, 21... days (within a day).
     If at least 4 invoices, and 60% of them, sit on one grid, that is the vendor's schedule.
     Measured on the grid rather than between neighbours, so an extra copy sent off the
-    schedule doesn't hide the schedule, and is itself still a near duplicate."""
+    schedule doesn't hide the schedule, and is itself still a near duplicate.
+
+    The longest interval that explains nearly as many bills as the best one wins. Every
+    fortnightly bill also sits on a weekly grid, so with "best score" alone, one copy placed
+    exactly halfway made the fee look weekly and the copy look scheduled."""
     if len(group) < 4:
         return None
     start = _day(group[0])
     offsets = [(_day(i) - start).days for i in group]
-    best, best_score, best_hits = None, 0.0, 0
-    for period in sorted({b - a for a, b in zip(offsets, offsets[1:]) if b - a >= 5}):   # +-1 day means nothing below weekly
+    fits: dict[int, float] = {}
+    for period in {b - a for a, b in zip(offsets, offsets[1:]) if b - a >= 5}:   # +-1 day means nothing below weekly
         misses = [min(o % period, period - o % period) for o in offsets]
         hits = sum(1 for m in misses if m <= 1)
-        score = sum(1.0 if m == 0 else 0.5 for m in misses if m <= 1)      # on the day counts double
-        if score > best_score:
-            best, best_score, best_hits = period, score, hits
-    if best and best_hits >= 4 and best_hits >= 0.6 * len(group):
-        return best
-    return None
+        if hits >= 4 and hits >= 0.6 * len(group):
+            fits[period] = sum(1.0 if m == 0 else 0.5 for m in misses if m <= 1)   # on the day counts double
+    if not fits:
+        return None
+    best = max(fits.values())
+    return max(period for period, score in fits.items() if score >= 0.7 * best)
 
 
 def _usual_ids(invoices: list[Invoice], test, min_count: int = 4, share: float = 0.6) -> set[str]:
@@ -310,11 +366,9 @@ def _usual_ids(invoices: list[Invoice], test, min_count: int = 4, share: float =
     for group in _by_vendor(invoices).values():
         if len(group) < min_count:
             continue
-        others_n = len(group) - 1
-        for idx, inv in enumerate(group):
-            hits = sum(1 for j, other in enumerate(group) if j != idx and test(other))
-            if hits >= share * others_n:
-                out.add(inv.id)
+        traits = [bool(test(inv)) for inv in group]
+        total = sum(traits)
+        out.update(inv.id for inv, trait in zip(group, traits) if total - trait >= share * (len(group) - 1))
     return out
 
 
@@ -325,9 +379,10 @@ def find_amount_outliers(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT
         if len(group) < cfg.min_history:
             continue
         logs = [math.log(i.amount) for i in group]
-        typical = math.exp(median(logs))
+        scale = _log_scale(logs)
+        typical = math.exp(scale[0])
         for inv in group:
-            z = _robust_log_z(inv.amount, logs)
+            z = _robust_log_z(inv.amount, scale)
             if z > cfg.outlier_z:
                 sev = "high" if z > 2 * cfg.outlier_z else "medium"
                 out.append(Anomaly(inv.id, "amount_outlier", sev,
@@ -337,19 +392,55 @@ def find_amount_outliers(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT
 
 
 def find_bank_account_changes(invoices: list[Invoice]) -> list[Anomaly]:
-    """First payment to a new bank account for an established vendor: the classic
-    'we changed our bank details' email scam."""
+    """Every unpaid invoice from an established vendor that asks for money to an account the
+    vendor hasn't been paid on: the classic 'we changed our bank details' email scam.
+
+    Not only the first such invoice: the second one to the same account is the same scam, and
+    an earlier invoice to it proves nothing, because whoever sends invoices also chooses their
+    dates. An account becomes trusted when money has gone to it (an invoice to it was paid) or
+    when a person checked it (bank_review "ok"). If nothing from this vendor has been marked
+    paid, its main account is trusted: the one on most invoices, and an older one it clearly
+    used before that. An account a person called fraud is never trusted, for any vendor.
+    Credit notes don't count: nobody is paid by one."""
+    bills = [i for i in invoices if i.kind == "invoice"]
+    fraud = {i.bank_idx for i in bills if i.bank_idx and i.bank_review == "fraud"}
     out = []
-    for group in _by_vendor(invoices).values():
-        seen: Counter = Counter()
+    for group in _by_vendor(bills).values():
+        used = Counter(i.bank_idx for i in group if i.bank_idx)
+        trusted = {i.bank_idx for i in group if i.bank_idx and (i.paid or i.bank_review == "ok")} - fraud
+        if used and not trusted:
+            main = max(used, key=lambda b: (b not in fraud, used[b]))   # ties: the first one seen
+            began = next(i.date for i in group if i.bank_idx == main)
+            before = Counter(i.bank_idx for i in group if i.bank_idx and i.date < began)
+            trusted = ({main} | {b for b, n in before.items() if n >= 3 and n >= used[main] / 4}) - fraud
         for inv in group:
-            if inv.bank_idx is None:
+            if not inv.bank_idx or inv.paid:
                 continue
-            if sum(seen.values()) >= 3 and inv.bank_idx not in seen:
+            others = used.total() - used[inv.bank_idx]
+            if inv.bank_idx in fraud:
                 out.append(Anomaly(inv.id, "bank_account_change", "high",
-                                   f"first payment to a new bank account after "
-                                   f"{sum(seen.values())} invoices to the usual one(s)"))
-            seen[inv.bank_idx] += 1
+                                   "asks for payment to a bank account a reviewer confirmed as fraud"))
+            elif inv.bank_idx not in trusted and others >= 3:
+                out.append(Anomaly(inv.id, "bank_account_change", "high",
+                                   f"a bank account this vendor has never been paid on; {others} other invoice(s) "
+                                   "use the usual one(s)"))
+    return out
+
+
+def find_missing_bank_accounts(invoices: list[Invoice]) -> list[Anomaly]:
+    """no_bank_account: a vendor whose invoices always show their account sends one without it.
+    Leaving it blank would otherwise be a way around the bank-change check, with the "new
+    details" following by email."""
+    out = []
+    for group in _by_vendor([i for i in invoices if i.kind == "invoice"]).values():
+        paid = [i for i in group if i.paid]
+        usual = paid if len(paid) >= 3 else group
+        shown = sum(1 for i in usual if i.bank_idx)
+        if shown < 3 or shown < 0.8 * len(usual):
+            continue
+        out += [Anomaly(i.id, "no_bank_account", "medium",
+                        f"no bank account on this invoice; {shown} of this vendor's {len(usual)} usual ones show it")
+                for i in group if not i.bank_idx and not i.paid]
     return out
 
 
@@ -382,16 +473,20 @@ def find_split_invoices(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_
     flagged: dict[str, str] = {}
     for group in _by_vendor(invoices).values():
         small = [i for i in group if i.amount < limit]
-        start = 0
-        for end in range(len(small)):
-            while (_day(small[end]) - _day(small[start])).days > cfg.split_window_days:
+        start, total, windows = 0, 0, []
+        for end, inv in enumerate(small):
+            total += _cents(inv.amount)
+            while (_day(inv) - _day(small[start])).days > cfg.split_window_days:
+                total -= _cents(small[start].amount)
                 start += 1
-            window = small[start:end + 1]
-            total = sum(i.amount for i in window)
-            if len(window) >= 2 and total >= limit:
-                for inv in window:
-                    flagged[inv.id] = (f"{len(window)} invoices within {cfg.split_window_days} days "
-                                       f"total {total:,.2f}, over the {limit:,.0f} approval threshold")
+            if end > start and total >= _cents(limit):
+                windows.append((start, end, total))
+        done = len(small)   # latest window first: each invoice shows the last window it is in
+        for start, end, total in reversed(windows):
+            for pos in range(start, min(end + 1, done)):
+                flagged[small[pos].id] = (f"{end - start + 1} invoices within {cfg.split_window_days} days "
+                                          f"total {total / 100:,.2f}, over the {limit:,.0f} approval threshold")
+            done = min(done, start)
     return [Anomaly(inv_id, "split_invoice", "medium", detail) for inv_id, detail in flagged.items()]
 
 
@@ -411,54 +506,82 @@ def _normalize_name(name: str) -> str:
     return re.sub(r"[\W_]", "", skeleton(name)).replace("i", "l")
 
 
-EXACT_NAME_COMPARE_LIMIT = 2000   # vendors; above this, only names sharing a start or an end are compared
-NAME_COMPARE_BUDGET = 4_000_000   # cheap comparisons per run: a ceiling of a few seconds, whatever the data
+EXACT_NAME_COMPARE_LIMIT = 2000   # vendors; above this, each name is compared with its nearest neighbours only
+NAME_COMPARE_BUDGET = 1_000_000    # cheap comparisons per run above that limit, shared equally between the names
 
 
-def _name_pairs(names: list[str], norm: dict[str, str], threshold: float):
-    """Pairs of vendor names that could be look-alikes, without comparing every name with
-    every other (which takes minutes for a few thousand vendors and would let one large
-    upload freeze the server).
+def _look_alikes(norm: dict[str, str], size: dict[str, int], threshold: float) -> dict[str, str]:
+    """{vendor: the vendor it looks like}, for vendors with almost the same name as another.
+    Of two alike, the one with fewer invoices is the look-alike. One partner is enough to flag
+    a vendor, so once it has one it isn't compared as the smaller side again; that also keeps
+    thousands of names that all resemble each other from producing millions of pairs.
 
-    Cheap tests rule most pairs out before the expensive comparison:
+    Comparing every name with every other takes minutes for a few thousand vendors and would
+    let one large upload freeze the server, so cheap tests rule most pairs out first:
     - length: two names can't be 85% alike if one is much longer than the other;
     - letters: an upper bound from the letters they share (quick_ratio).
-    Above EXACT_NAME_COMPARE_LIMIT vendors, names are also grouped by their first two and
-    last three characters and only compared within a group: a look-alike nearly always
-    keeps one end of the name it imitates."""
-    by_length = sorted(names, key=lambda n: (len(norm[n]), n))
-    budget = NAME_COMPARE_BUDGET
+    Above EXACT_NAME_COMPARE_LIMIT vendors, names are put in alphabetical order, forwards and
+    then spelled backwards, and each is compared with the names next to it. A look-alike with
+    one change shares at least half its letters with the original at one end, so it lands
+    beside it in one of the two. Every name gets the same number of comparisons, so thousands
+    of junk names can't use them up for the rest."""
+    reach = (2 - threshold) / threshold
+    if len(norm) <= EXACT_NAME_COMPARE_LIMIT:
+        orders, each = [sorted(norm, key=lambda n: (len(norm[n]), n))], len(norm)
+    else:
+        orders = [sorted(norm, key=lambda n: (norm[n], n)), sorted(norm, key=lambda n: (norm[n][::-1], n))]
+        each = max(20, NAME_COMPARE_BUDGET // (2 * len(norm)))
+    found: dict[str, str] = {}
+    for order in orders:
+        for i, a in enumerate(order):
+            length, rank = len(norm[a]), (size[a], a)
+            matcher = SequenceMatcher(None, "", norm[a])
+            for b in order[i + 1:i + 1 + each]:
+                other = len(norm[b])
+                if other > length * reach or length > other * reach:
+                    if len(orders) == 1:
+                        break       # sorted by length: every later name is longer still
+                    continue
+                minor, major = (a, b) if rank <= (size[b], b) else (b, a)
+                if minor in found:
+                    continue
+                matcher.set_seq1(norm[b])
+                if (matcher.real_quick_ratio() >= threshold and matcher.quick_ratio() >= threshold
+                        and SequenceMatcher(None, *sorted((norm[a], norm[b]))).ratio() >= threshold):
+                    found[minor] = major
+    return found
 
-    def window(group: list[str]):
-        nonlocal budget
-        for i, a in enumerate(group):
-            na = norm[a]
-            longest = len(na) * (2 - threshold) / threshold
-            matcher = SequenceMatcher(None, "", na)
-            for b in group[i + 1:]:
-                nb = norm[b]
-                if len(nb) > longest:
-                    break   # sorted by length: every later name is longer still
-                budget -= 1
-                if budget < 0:   # data built to be slow (or truly enormous): stop, stay responsive
-                    return
-                matcher.set_seq1(nb)
-                if matcher.real_quick_ratio() >= threshold and matcher.quick_ratio() >= threshold:
-                    yield (a, b) if a < b else (b, a)
 
-    if len(names) <= EXACT_NAME_COMPARE_LIMIT:
-        yield from window(by_length)
-        return
-    blocks: dict[str, list[str]] = defaultdict(list)
-    for name in by_length:
-        blocks["^" + norm[name][:2]].append(name)
-        blocks["$" + norm[name][-3:]].append(name)
-    seen = set()
-    for group in blocks.values():
-        for pair in window(group):
-            if pair not in seen:
-                seen.add(pair)
-                yield pair
+# Words that say what kind of company it is, not which one.
+_FILLER_WORDS = frozenset(skeleton(w) for w in (
+    "inc llc ltd limited corp corporation co company plc gmbh ag sa bv nv srl sarl spa ab oy pty "
+    "group holdings services accounts receivable payable billing the").split())
+
+
+def _core_words(key: str) -> tuple[str, ...]:
+    words = re.sub(r"[^\w ]", " ", key).split()
+    return tuple(dict.fromkeys(w for w in words if w not in _FILLER_WORDS))[:8]
+
+
+def _renamed_pairs(keys: list[str]) -> list[tuple[str, str]]:
+    """Vendors that are one name once legal and filler words are gone ("Calder Landscaping"
+    and "Calder Landscaping Group"), or where one is the other cut short ("Calder"). A shorter
+    name must keep the longer one's first word: "Water" is not "Thames Water".
+    Looks each shorter form up instead of comparing names with each other, so it is linear."""
+    by_words: dict[frozenset, list[str]] = defaultdict(list)
+    core = {key: _core_words(key) for key in keys}
+    for key, words in core.items():
+        if words:
+            by_words[frozenset(words)].append(key)
+    pairs = set()
+    for key, words in core.items():
+        for size in range(len(words)):
+            for rest in combinations(words[1:], size):
+                same = by_words.get(frozenset((words[0], *rest)), ())
+                for other in same[:2]:   # one partner is enough to flag a vendor
+                    if other != key:
+                        pairs.add((key, other) if key < other else (other, key))
+    return sorted(pairs)
 
 
 def find_similar_vendor_names(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[Anomaly]:
@@ -482,15 +605,14 @@ def find_similar_vendor_names(invoices: list[Invoice], cfg: DetectionConfig = DE
         groups[key] = [inv for n in names for inv in raw[n]]
     norm = {key: _normalize_name(label[key]) for key in groups}
     norm = {key: n for key, n in norm.items() if n}
-    out = []
-    for a, b in sorted(_name_pairs(list(norm), norm, cfg.name_similarity)):
-        if SequenceMatcher(None, norm[a], norm[b]).ratio() < cfg.name_similarity:
-            continue
-        minor, major = (a, b) if len(groups[a]) <= len(groups[b]) else (b, a)
-        for inv in groups[minor]:
-            out.append(Anomaly(inv.id, "similar_vendor_name", "medium",
-                               f"vendor '{inv.vendor}' looks like existing vendor '{label[major]}'"))
-    return out
+    size = {key: len(groups[key]) for key in norm}
+    looks_like = _look_alikes(norm, size, cfg.name_similarity)
+    for a, b in _renamed_pairs(list(norm)):
+        minor, major = (a, b) if (size[a], a) <= (size[b], b) else (b, a)
+        looks_like.setdefault(minor, major)
+    return [Anomaly(inv.id, "similar_vendor_name", "medium",
+                    f"vendor '{inv.vendor}' looks like existing vendor '{label[major]}'")
+            for minor, major in sorted(looks_like.items()) for inv in groups[minor]]
 
 
 def find_confusable_vendors(invoices: list[Invoice]) -> list[Anomaly]:
@@ -539,13 +661,23 @@ def find_bank_issues(invoices: list[Invoice]) -> list[Anomaly]:
 
 
 def find_new_vendor_large(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[Anomaly]:
-    """A large invoice from a vendor with almost no history."""
+    """A large invoice from a vendor with little history: one of its first invoices, or, until
+    there are enough for the unusual-amount check, one far above both its own others and the
+    company's usual bill (a few small invoices to warm a fake vendor up, then the real one)."""
     if len(invoices) < 10:
         return []
     overall = median(i.amount for i in invoices)
     out = []
     for group in _by_vendor(invoices).values():
+        if len(group) >= cfg.min_history:
+            continue
         if len(group) > cfg.new_vendor_max_invoices:
+            for inv in group:
+                own = median(o.amount for o in group if o is not inv)
+                if inv.amount > cfg.new_vendor_multiple * own and inv.amount > 2 * overall:
+                    out.append(Anomaly(inv.id, "new_vendor_large", "medium",
+                                       f"{inv.amount / own:.1f}x the vendor's other {len(group) - 1} invoices "
+                                       f"(typically {own:,.2f})"))
             continue
         for inv in group:
             if inv.amount > cfg.new_vendor_multiple * overall:
@@ -595,7 +727,7 @@ def ml_features(invoices: list[Invoice]) -> list[list[float]]:
     the features as they are until there is a real labelled ledger to retune the cut-off.
     """
     groups = _by_vendor(invoices)
-    logs = {v: [math.log(i.amount) for i in g] for v, g in groups.items()}
+    scales = {v: _log_scale([math.log(i.amount) for i in g]) for v, g in groups.items() if len(g) >= 3}
     gap_before: dict[str, float] = {}
     for group in groups.values():
         gaps = [(_day(b) - _day(a)).days for a, b in zip(group, group[1:])]
@@ -607,7 +739,7 @@ def ml_features(invoices: list[Invoice]) -> list[list[float]]:
     for inv in invoices:
         d = _day(inv)
         key = _vendor_key(inv.vendor)
-        z = _robust_log_z(inv.amount, logs[key]) if len(logs[key]) >= 3 else 0.0
+        z = _robust_log_z(inv.amount, scales[key]) if key in scales else 0.0
         rows.append([
             math.log1p(inv.amount),
             max(-10.0, min(10.0, z)),
@@ -619,9 +751,20 @@ def ml_features(invoices: list[Invoice]) -> list[list[float]]:
     return rows
 
 
+def ml_available() -> bool:
+    """Whether the Isolation Forest can run here. scikit-learn is a required dependency, but a
+    broken install (a blocked or missing binary) only shows when it is imported. Callers that
+    report results must say so, or a check that never ran looks like a clean ledger."""
+    try:
+        import sklearn.ensemble  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def ml_scores(invoices: list[Invoice]) -> dict[str, float]:
     """Isolation Forest anomaly score per invoice (higher = more unusual).
-    Returns {} if scikit-learn isn't installed."""
+    Returns {} if scikit-learn can't be loaded: see ml_available()."""
     try:
         import numpy as np
         from sklearn.ensemble import IsolationForest
@@ -714,16 +857,22 @@ def match_credits(invoices: list[Invoice]) -> dict[str, str]:
             bills[(_vendor_key(inv.vendor), _cents(inv.amount))].append(inv)
     for group in bills.values():
         group.sort(key=lambda i: (i.date, i.id))
+    dates = {key: [b.date for b in group] for key, group in bills.items()}
     for credit in sorted((i for i in invoices if i.kind == "credit"), key=lambda i: (i.date, i.id)):
         if credit.id in links:
             continue           # it named its invoice: don't guess another one
-        candidates = [b for b in bills.get((_vendor_key(credit.vendor), _cents(credit.amount)), ())
-                      if b.id not in used and b.date <= credit.date
-                      and (_day(credit) - _day(b)).days <= CREDIT_MATCH_DAYS]
-        if candidates:
-            bill = candidates[-1]
-            used.add(bill.id)
-            matched[credit.id] = bill.id
+        key = (_vendor_key(credit.vendor), _cents(credit.amount))
+        pos = bisect_right(dates.get(key, []), credit.date) - 1      # the last one before the credit
+        while pos >= 0:
+            bill = bills[key].pop(pos)   # used already, about to be, or too old for every later credit too
+            dates[key].pop(pos)
+            pos -= 1
+            if bill.id in used:
+                continue
+            if (_day(credit) - _day(bill)).days <= CREDIT_MATCH_DAYS:
+                used.add(bill.id)
+                matched[credit.id] = bill.id
+            break
     return matched
 
 
@@ -758,6 +907,16 @@ def find_credit_issues(invoices: list[Invoice], matched: dict[str, str]) -> list
     for inv in invoices:
         if inv.kind == "invoice":
             billed[_vendor_key(inv.vendor)].append(inv)
+    by_ref: dict[tuple[str, str], list[Invoice]] = defaultdict(list)
+    history: dict[str, tuple[list[str], list[int]]] = {}     # vendor -> dates, running total billed
+    for vendor, group in billed.items():
+        group.sort(key=lambda i: i.date)
+        running, total = [], 0
+        for b in group:
+            by_ref[(vendor, _ref_key(b.id))].append(b)
+            total += _cents(b.amount)
+            running.append(total)
+        history[vendor] = ([b.date for b in group], running)
     seen: dict[tuple, str] = {}
     for credit in sorted((i for i in invoices if i.kind == "credit"), key=lambda i: (i.date, i.id)):
         key = (_vendor_key(credit.vendor), _cents(credit.amount), credit.date)
@@ -773,12 +932,11 @@ def find_credit_issues(invoices: list[Invoice], matched: dict[str, str]) -> list
             out.append(Anomaly(credit.id, "unmatched_credit", "medium",
                                f"refers to {credit.reference}, which matches more than one invoice "
                                "from this vendor"))
-            for bill in invoices:
-                if (bill.kind == "invoice" and _vendor_key(bill.vendor) == _vendor_key(credit.vendor)
-                        and _ref_key(bill.id) == _ref_key(credit.reference)):
-                    out.append(Anomaly(bill.id, "unmatched_credit", "medium",
-                                       f"credit note {credit.id} names a number that also matches "
-                                       "another invoice, so this one is not cancelled"))
+            # Taken out once used: a second credit naming the same number adds nothing to these.
+            for bill in by_ref.pop((_vendor_key(credit.vendor), _ref_key(credit.reference)), ()):
+                out.append(Anomaly(bill.id, "unmatched_credit", "medium",
+                                   f"credit note {credit.id} names a number that also matches "
+                                   "another invoice, so this one is not cancelled"))
             continue
         if link and link[1] != "partial":
             bill_id, status = link
@@ -789,43 +947,67 @@ def find_credit_issues(invoices: list[Invoice], matched: dict[str, str]) -> list
             continue
         if link:
             continue           # reduces the invoice it names, within its amount: ordinary
-        before = [b for b in billed.get(_vendor_key(credit.vendor), ()) if b.date <= credit.date]
+        dates, running = history.get(_vendor_key(credit.vendor), ([], []))
+        before = bisect_right(dates, credit.date)
         if not before:
             out.append(Anomaly(credit.id, "unmatched_credit", "medium",
                                f"credit note from '{credit.vendor}', which has no invoices on file before it"))
-        elif _cents(credit.amount) > sum(_cents(b.amount) for b in before):
+        elif _cents(credit.amount) > running[before - 1]:
             out.append(Anomaly(credit.id, "unmatched_credit", "medium",
                                f"credit of {credit.amount:,.2f} is more than everything '{credit.vendor}' "
-                               f"has billed ({sum(b.amount for b in before):,.2f})"))
+                               f"has billed ({running[before - 1] / 100:,.2f})"))
     return out
 
 
-def find_reissues(invoices: list[Invoice], matched: dict[str, str], days: int = 90) -> list[Anomaly]:
-    """reissued_invoice: a later invoice for the same vendor and amount as one a credit note
-    cancelled. Usually the corrected copy, and not a duplicate, but it is exactly what a
-    fake credit note would be used for: "cancel" an invoice that was already paid, so its
-    copy no longer looks like a duplicate and is paid a second time. So the copy waits,
-    lightly flagged, until someone has confirmed the credit note with the vendor."""
+def find_reissues(invoices: list[Invoice], matched: dict[str, str], days: int = 90,
+                  incomplete: dict[str, str] | None = None) -> list[Anomaly]:
+    """reissued_invoice: another invoice for the same vendor and (nearly) the same amount as one
+    a credit note cancelled. Usually the corrected copy, and not a duplicate, but it is exactly
+    what a fake credit note would be used for: "cancel" an invoice that was already paid, so
+    its copy no longer looks like a duplicate and is paid a second time. So the copy waits,
+    lightly flagged, until someone has confirmed the credit note with the vendor.
+
+    "Nearly" is within 3%: a copy half a percent higher used to walk through. If the original
+    was paid, every such invoice waits, not just the first (which could be a decoy)."""
     by_id = {i.id: i for i in invoices}
     cancelled = {bill_id: credit_id for credit_id, bill_id in matched.items()}
+    by_vendor: dict[str, list[tuple[int, int]]] = defaultdict(list)   # vendor -> (cents, position)
+    for pos, inv in enumerate(invoices):
+        if inv.kind == "invoice" and inv.id not in cancelled and not inv.paid:
+            by_vendor[_vendor_key(inv.vendor)].append((_cents(inv.amount), pos))
+    for group in by_vendor.values():
+        group.sort()
+    budget: dict[str, int] = defaultdict(lambda: VENDOR_COMPARE_BUDGET)
     out, taken = [], set()
-    for bill_id, credit_id in sorted(cancelled.items()):
+    for bill_id, credit_id in sorted(cancelled.items(), key=lambda kv: (by_id[kv[0]].paid is None, kv[0])):
         original = by_id[bill_id]
-        for inv in sorted(invoices, key=lambda i: (i.date, i.id)):
-            if (inv.kind == "invoice" and inv.id not in cancelled and inv.id not in taken
-                    and _vendor_key(inv.vendor) == _vendor_key(original.vendor)
-                    and _cents(inv.amount) == _cents(original.amount)
-                    and 0 <= (_day(inv) - _day(original)).days <= days and inv.id != bill_id):
-                taken.add(inv.id)
-                if original.paid:
-                    out.append(Anomaly(inv.id, "reissued_invoice", "high",
-                                       f"same vendor and amount as invoice {bill_id}, which was already PAID on "
-                                       f"{original.paid} and then cancelled by credit note {credit_id}: paying this "
-                                       "pays twice unless the vendor refunds the original"))
-                else:
-                    out.append(Anomaly(inv.id, "reissued_invoice", "low",
-                                       f"same vendor and amount as invoice {bill_id}, which credit note {credit_id} "
-                                       "cancels: pay once that credit is confirmed with the vendor"))
+        vendor, cents = _vendor_key(original.vendor), _cents(original.amount)
+        group = by_vendor.get(vendor, [])
+        near = group[bisect_left(group, (round(0.97 * cents), -1)):
+                     bisect_right(group, (round(1.03 * cents), len(invoices)))]
+        budget[vendor] -= len(near)
+        if budget[vendor] < 0:
+            if incomplete is not None and budget[vendor] + len(near) >= 0:   # once: from here on, all of them
+                for _, pos in group:
+                    incomplete.setdefault(invoices[pos].id, "this vendor has too many invoices and credit notes for "
+                                                            "similar amounts to tell which replaces which")
+            continue
+        for copy_cents, pos in sorted(near, key=lambda e: (e[0] != cents, invoices[e[1]].date, invoices[e[1]].id)):
+            inv = invoices[pos]
+            if inv.id in taken or not -10 <= (_day(inv) - _day(original)).days <= days:
+                continue
+            taken.add(inv.id)
+            same = ("same vendor and amount as" if copy_cents == cents
+                    else "same vendor and nearly the same amount as")
+            if original.paid:
+                out.append(Anomaly(inv.id, "reissued_invoice", "high",
+                                   f"{same} invoice {bill_id}, which was already PAID on "
+                                   f"{original.paid} and then cancelled by credit note {credit_id}: paying this "
+                                   "pays twice unless the vendor refunds the original"))
+            else:
+                out.append(Anomaly(inv.id, "reissued_invoice", "low",
+                                   f"{same} invoice {bill_id}, which credit note {credit_id} "
+                                   "cancels: pay once that credit is confirmed with the vendor"))
                 break
     return out
 
@@ -849,7 +1031,7 @@ def find_duplicate_numbers(invoices: list[Invoice]) -> list[Anomaly]:
     re-sent invoice with a new date or a changed amount, the commonest way duplicates are paid."""
     seen: dict[tuple, Invoice] = {}
     out = []
-    for inv in sorted(invoices, key=lambda i: (i.date, i.id)):
+    for inv in sorted(invoices, key=_original_first):
         key, number = _number_key(inv.id)
         if number is None or len(key) < 3:
             continue           # too short to mean anything ("7", "A1")
@@ -919,7 +1101,18 @@ def find_future_dates(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CO
 
 
 # ---------------------------------------------------------------- combine
+def _usable(amount: float) -> bool:
+    return isinstance(amount, (int, float)) and math.isfinite(amount) and 0.005 <= amount < 1e12
+
+
 def detect(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[Anomaly]:
+    """Every flag, strongest first. An invoice a check could not finish carries a `not_checked`
+    flag, so it waits for a person; incomplete_checks() summarises them for the caller."""
+    # The database and every importer refuse such amounts. If one gets here anyway it must not
+    # stop the checks for the whole company, and must not be paid.
+    incomplete = {i.id: "the amount is not a usable number, so no check could run"
+                  for i in invoices if not _usable(i.amount)}
+    invoices = [i for i in invoices if i.id not in incomplete]
     # Credit notes are not purchases. The checks that learn what is normal for a vendor
     # (amounts, timing, splits, the ML model) look at invoices only, so a credit can't skew
     # them or be mistaken for a duplicate of the invoice it cancels.
@@ -929,15 +1122,19 @@ def detect(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> li
     # An invoice that was cancelled and then re-issued correctly is not a duplicate of its
     # replacement: leave cancelled invoices out of the duplicate checks.
     live = [i for i in bills if i.id not in cancelled]
+    # Except from the number check when the original was PAID: a credit note anyone can send
+    # must not make a second bill with the same number acceptable.
+    numbered = [i for i in bills if i.id not in cancelled or i.paid]
     found = [
         *find_duplicates(live),
-        *find_duplicate_numbers(live),
+        *find_duplicate_numbers(numbered),
         *find_sequential_numbers(bills, cfg),
         *find_future_dates(invoices, cfg),
-        *find_reissues(bills, matched),
-        *find_near_duplicates(live, cfg),
+        *find_reissues(bills, matched, incomplete=incomplete),
+        *find_near_duplicates(live, cfg, incomplete),
         *find_amount_outliers(bills, cfg),
         *find_bank_account_changes(invoices),
+        *find_missing_bank_accounts(invoices),
         *find_shared_bank_accounts(invoices),
         *find_split_invoices(bills, cfg),
         *find_below_threshold(bills, cfg),
@@ -953,7 +1150,16 @@ def detect(invoices: list[Invoice], cfg: DetectionConfig = DEFAULT_CONFIG) -> li
     ]
     if cfg.use_ml:
         found += find_ml_outliers(bills, cfg)
+    found += [Anomaly(inv_id, "not_checked", "medium", why) for inv_id, why in incomplete.items()]
     return sorted(found, key=lambda a: (SEVERITY_RANK[a.severity], a.invoice_id, a.rule))
+
+
+def incomplete_checks(found: list[Anomaly], cfg: DetectionConfig = DEFAULT_CONFIG) -> list[str]:
+    """What a run could not check, for the audit log and the screen: [] when everything ran.
+    Give it detect()'s result. The machine-learning check is listed as "ml_outlier"."""
+    out = [] if not cfg.use_ml or ml_available() else ["ml_outlier"]
+    n = sum(1 for a in found if a.rule == "not_checked")
+    return out + ([f"not_checked: {n} invoice(s)"] if n else [])
 
 
 # Rules that are one fact wearing two names. risk_scores counts the strongest only,
