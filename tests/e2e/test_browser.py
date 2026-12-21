@@ -557,7 +557,7 @@ class BrowserTest(unittest.TestCase):
         p.click("button:text('Run detection')")
         p.wait_for_selector("tbody tr.clickable")
         big = p.evaluate("""async () => {
-            const r = await fetch('/review-queue', {headers: {'X-Requested-With': 'fetch'}});
+            const r = await fetch('/review-queue?limit=500', {headers: {'X-Requested-With': 'fetch'}});
             const q = await r.json();
             return q.find((i) => i.status === 'open' && i.amount >= 10000 && i.kind !== 'credit'
                               && !['INV-0249', 'INV-0255'].includes(i.invoice_id)).invoice_id;
