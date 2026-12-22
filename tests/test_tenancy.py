@@ -22,9 +22,9 @@ class TenantSeedMixin:
             self.app.add_invoice(org, "INV-1", "Acme", 100.0, "2026-01-05", "SHARED-ACCT", who)
             self.app.audit(org, who, "seeded")
         self.app.add_invoice(self.b, "INV-2", "Globex", 999.0, "2026-01-06", "B-ONLY-ACCT", "bob")
-        self.app.save_flags(self.a, [Anomaly("INV-1", "duplicate", "high", "a-flag")])
+        self.app.save_flags(self.a, [Anomaly("INV-1", "duplicate", "high", "a-flag")], checked=["INV-1"])
         self.app.save_flags(self.b, [Anomaly("INV-1", "duplicate", "high", "b-flag"),
-                                     Anomaly("INV-2", "round_amount", "low", "b-flag")])
+                                     Anomaly("INV-2", "round_amount", "low", "b-flag")], checked=["INV-1", "INV-2"])
         self.app.set_review(self.a, "INV-1", "confirmed", "alice")
         self.app.set_review(self.b, "INV-2", "dismissed", "bob")
         for org, who in ((self.a, "alice"), (self.b, "bob")):  # both received the very same PDF

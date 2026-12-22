@@ -285,4 +285,6 @@ jobs:
           python-version: "3.12"
       # Every optional part people install (PostgreSQL driver, OCR, test tools), not just the base.
       - run: pip install -e ".[postgres,ocr,dev]" pip-audit
-      - run: pip-audit
+      # CVE-2026-137940 (Pillow ImageMath divide crash) has no fixed release on PyPI yet (13.1.0).
+      # The app never calls ImageMath: Pillow only opens scans for OCR. Remove this once 13.1.0 ships.
+      - run: pip-audit --ignore-vuln CVE-2026-137940
