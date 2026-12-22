@@ -526,7 +526,7 @@ class Database:
     def detection_inputs(self, org_id: str) -> list[Invoice]:
         with self._tx(org_id) as run:
             rows = run("SELECT i.id, i.vendor, i.amount, i.invoice_date, i.bank_idx, d.totals_issue, i.kind, i.reference, "
-                       "p.paid_at, i.bank_check, r.verdict, r.deciding_rule, r.approved_by, o.approval_threshold "
+                       "p.paid_at, i.bank_check, r.verdict, r.deciding_rule, r.rules, r.approved_by, o.approval_threshold "
                        "FROM invoices i JOIN orgs o ON o.id = i.org_id "
                        "LEFT JOIN reviews r ON r.org_id = i.org_id AND r.invoice_id = i.id "
                        "LEFT JOIN documents d ON d.org_id = i.org_id AND d.invoice_id = i.id "
@@ -681,7 +681,7 @@ class Database:
                             run("SELECT id, vendor, bank_idx FROM invoices WHERE org_id = ?", (org_id,))}
                 # A person who accepts a vendor's account accepts it for all of that vendor's invoices.
                 accepted = {accounts[r["invoice_id"]] for r in run(
-                    "SELECT r.invoice_id, r.verdict, r.deciding_rule, r.approved_by, i.amount, i.kind, "
+                    "SELECT r.invoice_id, r.verdict, r.deciding_rule, r.rules, r.approved_by, i.amount, i.kind, "
                     "o.approval_threshold FROM reviews r JOIN orgs o ON o.id = r.org_id "
                     "JOIN invoices i ON i.org_id = r.org_id AND i.id = r.invoice_id WHERE r.org_id = ?", (org_id,))
                     if _bank_verdict(r, reviewers) == "ok"}
@@ -796,13 +796,16 @@ class Database:
 
     # ----- payments -----
     def mark_paid(self, org_id: str, invoice_ids: list[str], paid_by: str, reference: str | None = None,
-                  expected_flags: dict[str, frozenset] | None = None) -> list[str]:
+                  expected_flags: dict[str, frozenset] | None = None,
+                  expected_reviews: dict[str, tuple | None] | None = None) -> list[str]:
         """Record payment of these invoices. Returns the ids newly marked (already paid ones are skipped).
 
         expected_flags is what the "pay" decision was based on: {invoice id: its flagged rules}.
         They are read again inside this transaction (holding the same lock a detection run
         takes) and, if any differs, nothing is recorded and FlagsChanged is raised. Otherwise a
-        detection run landing between the decision and the payment would go unseen."""
+        detection run landing between the decision and the payment would go unseen.
+        expected_reviews ({invoice id: review_states() entry}) is checked the same way, so a
+        reviewer turning a release into "do not pay" at that moment is not overruled."""
         # One statement per invoice that does nothing if it is already paid, so two people
         # marking the same invoice at the same moment can't both succeed (or cause an error).
         marked = []
@@ -815,6 +818,9 @@ class Database:
                     if r["invoice_id"] in now:
                         now[r["invoice_id"]].add(r["rule"])
                 changed = [i for i in now if now[i] != set(expected_flags.get(i, ()))]
+                if expected_reviews is not None:
+                    states = self._review_states(run, org_id)
+                    changed += [i for i in now if i not in changed and states.get(i) != expected_reviews.get(i)]
                 if changed:
                     raise FlagsChanged(changed)
             for inv_id in dict.fromkeys(invoice_ids):
@@ -824,6 +830,17 @@ class Database:
                 if done:
                     marked.append(inv_id)
         return marked
+
+    def review_states(self, org_id: str) -> dict[str, tuple]:
+        """{invoice id: what its review says now}, to notice a review changed under a payment."""
+        with self._tx(org_id) as run:
+            return self._review_states(run, org_id)
+
+    @staticmethod
+    def _review_states(run, org_id: str) -> dict[str, tuple]:
+        return {r["invoice_id"]: (r["verdict"], r["action"], r["reviewer"], r["reviewed_at"], r["approved_by"])
+                for r in run("SELECT invoice_id, verdict, action, reviewer, reviewed_at, approved_by "
+                             "FROM reviews WHERE org_id = ?", (org_id,))}
 
     def unmark_paid(self, org_id: str, invoice_id: str) -> bool:
         with self._tx(org_id) as run:
@@ -882,8 +899,8 @@ class Database:
 def _bank_verdict(r: dict, reviewers: int) -> str | None:
     """What people decided about an invoice's bank account ("ok", "fraud"), if that is what
     their review was about. Accepting a large one counts once the second person has agreed."""
-    if r["deciding_rule"] != "bank_account_change":
-        return None
+    if "bank_account_change" not in (r["rules"] or "").split(",") and r["deciding_rule"] != "bank_account_change":
+        return None   # judged by every flag reviewed, not only the one named as the reason
     if r["verdict"] == "confirmed":
         return "fraud"
     waiting = needs_second_approval(r["amount"], r["kind"], r["approval_threshold"], r["verdict"], "pay", reviewers)

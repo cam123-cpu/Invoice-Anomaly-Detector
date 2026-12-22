@@ -1057,6 +1057,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         seen: dict[str, set] = {}
         for a in db.list_anomalies(org, None):
             seen.setdefault(a["invoice_id"], set()).add(a["rule"])
+        reviewed = db.review_states(org)   # likewise for a review changed meanwhile
         decisions = decisions_for(org, full_queue(org))
         known = {i["id"] for i in db.all_invoices(org)}
         missing = [i for i in body.invoice_ids if i not in known]
@@ -1072,10 +1073,11 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         wanted = list(dict.fromkeys(body.invoice_ids))
         try:
             marked = db.mark_paid(org, wanted, user["sub"], body.reference,
-                                  expected_flags={i: frozenset(seen.get(i, ())) for i in wanted})
+                                  expected_flags={i: frozenset(seen.get(i, ())) for i in wanted},
+                                  expected_reviews={i: reviewed.get(i) for i in wanted})
         except FlagsChanged as exc:
-            raise HTTPException(409, "Detection found something new on " + ", ".join(exc.invoice_ids[:10])
-                                + " while you were marking it. Review it again; nothing was marked.") from None
+            raise HTTPException(409, "Detection or a reviewer changed " + ", ".join(exc.invoice_ids[:10])
+                                + " while you were marking it. Look at it again; nothing was marked.") from None
         if marked:
             db.audit(org, user["sub"], "invoices_paid",
                      f"{len(marked)} marked paid" + (f" ({body.reference.strip()[:60]})" if body.reference else ""))

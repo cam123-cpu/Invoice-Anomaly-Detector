@@ -68,6 +68,36 @@ class PersistentFlagTests(DbTestCase):
         self.run_detection()
         self.assertIn("bank_account_change", self.stored("M11"))
 
+    def test_confirming_fraud_for_another_reason_still_marks_the_account(self):
+        """Round 2, F1: choosing "shared bank account" as the reason used to skip the fraud mark."""
+        self.add(9, "GOOD-1", "G")
+        self.add(1, "MULE-9", "M", start=10)
+        self.app.add_invoice(self.a, "W1", "Widgets W", 800.0, "2026-04-05", "MULE-9", "bob")
+        self.run_detection()
+        rules = self.stored("M10")
+        self.assertIn("bank_account_change", rules)
+        other = sorted(rules - {"bank_account_change"})[0]
+        self.app.set_review(self.a, "M10", "confirmed", "alice", because=other)
+        reviews = {i.id: i.bank_review for i in self.app.detection_inputs(self.a)}
+        self.assertEqual(reviews["M10"], "fraud")
+        self.assertIn(("W1", "bank_account_change"), self.run_detection())
+
+    def test_a_payment_does_not_overrule_a_review_changed_meanwhile(self):
+        """Round 2, F2: the payment re-reads the review inside its transaction."""
+        from invoice_detector.db import FlagsChanged
+        self.add(9, "GOOD-1", "G")
+        self.add(1, "MULE-9", "M", start=10)
+        self.run_detection()
+        self.app.set_review(self.a, "M10", "dismissed", "alice")
+        flags = {i: frozenset(self.stored(i)) for i in ("M10",)}
+        before = self.app.review_states(self.a)
+        self.app.set_review(self.a, "M10", "confirmed", "bob", action="do_not_pay")   # lands in between
+        with self.assertRaises(FlagsChanged):
+            self.app.mark_paid(self.a, ["M10"], "carol", expected_flags=flags,
+                               expected_reviews={"M10": before.get("M10")})
+        self.assertEqual(self.app.mark_paid(self.a, ["M10"], "carol", expected_flags=flags,
+                                            expected_reviews={"M10": self.app.review_states(self.a)["M10"]}), ["M10"])
+
     def test_accepting_a_large_change_counts_only_after_the_second_approval(self):
         self.app.create_user(self.a, "alice", "alice-password-123", "admin")
         self.app.create_user(self.a, "bob", "bob-password-1234", "accountant")
