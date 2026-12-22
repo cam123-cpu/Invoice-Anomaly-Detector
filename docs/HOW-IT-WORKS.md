@@ -1103,14 +1103,19 @@ magic numbers scattered through the code, and the approval threshold is overridd
 
 | Rule | How it works | Data structure / technique | Weight |
 |---|---|---|---|
-| `duplicate` | Same vendor (case and spacing ignored) + amount to the cent + date as an earlier invoice | Hash map keyed by `(vendor key, cents, date)`; one pass after sorting by date | 0.80 |
-| `bank_account_change` | Established vendor (3+ invoices) paid to an account it has never used | Per-vendor `Counter` of blind indexes, walked in date order | 0.80 |
+| `duplicate` | Same vendor (case and spacing ignored) + amount to the cent + date as another invoice. The paid one is the original, else the earlier one | Hash map keyed by `(vendor key, cents, date)`; one pass after sorting paid first, then by date | 0.80 |
+| `bank_account_change` | Any unpaid invoice to an account an established vendor (3+ invoices to other accounts) has never been paid on. If nothing from the vendor is marked paid, its most used account counts as the real one. Credit notes don't count as history | Per-vendor `Counter` of blind indexes; trusted accounts are the ones with a paid invoice | 0.80 |
+| `no_bank_account` | No account on an unpaid invoice, from a vendor that shows one on at least 80% of its invoices (and on 3 or more) | Per-vendor count | 0.35 |
+| `not_checked` | A check could not be completed for this invoice | Reported by the checks themselves; see `incomplete_checks()` | 0.35 |
+| `confusable_vendor_name` | Two spellings with one look-alike skeleton (UTS #39 idea): "Acme Corp" in Cyrillic letters next to the Latin one. The spelling with the most invoices is the real one; the others are flagged | `textnorm.skeleton()` maps look-alike letters to Latin; group by skeleton, then by spelling | 0.75 |
 | `shared_bank_account` | One account used by two or more vendors; flags the minority vendor | Nested `defaultdict`: account → vendor → invoices | 0.70 |
 | `amount_outlier` | Far above this vendor's history | Robust z-score on log amounts (below) | 0.55, or 0.75 if extreme |
 | `split_invoice` | 2+ invoices within 3 days, each under the approval limit, together over it | Sliding window with two pointers over date-sorted invoices | 0.50 |
-| `near_duplicate` | Same vendor + amount, 1–10 days apart | Group by `(vendor, amount)`, compare neighbours with `zip(group, group[1:])` | 0.50 |
-| `similar_vendor_name` | Names ≥ 85% similar, e.g. "Acme Supplies" / "Acme Suppiles" | `difflib.SequenceMatcher` similarity ratio on normalized names, all pairs | 0.50 |
-| `new_vendor_large` | Vendor with ≤ 2 invoices billing over 5× the overall median | Grouping + median | 0.40 |
+| `near_duplicate` | Same vendor + amount, 1–10 days apart (or off a fixed fee's schedule); or within 1% or 1.00, whichever is more, on the same day, or within the window under a lightly edited number (`AC-105` / `AC-105A`) | Group by `(vendor, amount)`, compare neighbours; the close-amount pass keeps the last ten days sorted by amount and looks up near amounts by binary search. Each vendor has its own work budget, and invoices beyond it are flagged `not_checked` | 0.50 |
+| `similar_vendor_name` | Names ≥ 85% similar, e.g. "Acme Supplies" / "Acme Suppiles"; or the same without legal and filler words ("Acme Supplies Group"), or one the other cut short ("Acme") | `difflib.SequenceMatcher` ratio on skeletons (look-alike letters already folded); above 2,000 vendors each name is compared with its alphabetical neighbours, forwards and backwards. Shortened names are found by set lookup | 0.50 |
+| `mixed_script_name` | A word mixes Latin, Cyrillic, Greek or Armenian letters | Unicode character names | 0.50 |
+| `invalid_bank_account` | IBAN with wrong mod-97 check digits or wrong length for its country | Computed when the invoice is stored (`db.bank_account_problem`), kept beside the encrypted account | 0.45 |
+| `new_vendor_large` | Vendor with ≤ 2 invoices billing over 5× the overall median; or with 3–7, one over 5× the vendor's own other invoices and over 2× the overall median | Grouping + median | 0.40 |
 | `ml_outlier` | Unusual combination of features | Isolation Forest (below) | 0.35 |
 | `below_threshold` | Within 5% under the approval limit | Simple range check | 0.20 |
 | `round_amount` | Multiple of 1,000, at least 1,000 | Modulo | 0.15 |
@@ -1118,6 +1123,11 @@ magic numbers scattered through the code, and the approval threshold is overridd
 
 Why a monthly subscription doesn't trigger `near_duplicate`: the same amount from the same vendor
 30 days apart is outside the 10-day window. A test checks exactly this.
+
+Vendor names are cleaned when they come in (`textnorm.clean_text`: NFKC, invisible format
+characters removed), so `Acme Corp` with a zero-width space or in fullwidth letters is simply
+`Acme Corp`. Every rule that groups by vendor uses the look-alike skeleton, so a name written
+with Cyrillic letters still meets the bank-account and duplicate checks of the vendor it imitates.
 
 ### 7.3 Robust statistics for unusual amounts
 
@@ -1219,9 +1229,12 @@ A reviewed invoice **reopens** only when a new, meaningful flag appears after th
 flag that goes away, or Isolation Forest / round / weekend churn, does not reopen it). A
 standing "hold" or "do not pay" stays until someone changes it.
 
-**Vendor routines.** Round amounts and weekend dates are not flagged for a vendor that usually
-bills that way (at least 4 invoices, 60% of them). A vendor billing on a steady rhythm (e.g.
-every 7 days) is not a near-duplicate; a copy off that rhythm still is.
+**Vendor routines.** Round amounts and weekend dates are not flagged when the vendor's other
+invoices already show that habit (at least 4 invoices, and 60% of the rest). The invoice being
+judged does not count toward that share, so a new pile of round bills cannot excuse itself.
+A vendor billing on a fixed grid (first date, then every 7 days, within a day) is not a
+near-duplicate. A second bill in the same grid slot is: the one closer to the grid date is the
+fee, and the other is the copy. A copy two or more days off the grid is still a near-duplicate.
 
 Weights are **recomputed from stored decisions every time**, never edited in place. The reviews
 table is the single source of truth, so the system can always explain *why* a weight is what it
@@ -1231,20 +1244,22 @@ is.
 
 `evaluate.py` runs everything on 10 synthetic datasets with known planted anomalies and reports:
 
-- **Precision:** of the invoices flagged (risk ≥ 30), how many were really planted? **96.6%**
-- **Recall:** of the planted invoices, how many were flagged? **93.3%** (the misses are invoices
+- **Precision:** of the invoices flagged (risk ≥ 30), how many were really planted? **98.5%**
+- **Recall:** of the planted invoices, how many were flagged? **92.9%** (the misses are invoices
   whose only signal is a weak one, such as a round amount, which score below 30 by design)
 - **Top-k hit rate:** if you review only as many invoices as were planted, taken from the top of
-  the queue, how many are real? **96.7%**
-- **Per-rule recall:** 100% for every kind of planted problem.
+  the queue, how many are real? **98.6%**
+- **Per-rule recall:** 100% for the 18 rules with planted cases. Eight rules have none (the README lists them).
 
 There is a **trade-off** between precision and recall: lower the cut-off and you catch more but
 raise more false alarms. A test enforces minimum precision and recall, so a change that quietly
 makes detection worse fails the build (a **regression test**).
 
 **Be honest when you explain this:** the anomalies were planted by the same code base that
-detects them, so these figures are an upper bound. Real performance must be measured on a
-company's real, labelled invoices.
+detects them, so these figures are an upper bound. Two separately written sets of fraud schemes
+give 77% and 86% caught (68% and 55% before the December 2026 fixes), with 9% and 7% of clean
+invoices held, and those are synthetic too. The README lists what is still missed. Real
+performance must be measured on a company's real, labelled invoices.
 
 ---
 
@@ -1273,7 +1288,9 @@ it negated for display (`CASE WHEN kind = 'credit' THEN -amount ...`), so sums a
    vendor, same amount, a few days later) is not called a duplicate. It gets
    `reissued_invoice` instead (weight 0.35, *hold*): found in the pen test, a fake credit note
    could otherwise "cancel" an invoice that was already paid so that its copy sailed through
-   as clean. The copy waits until someone has confirmed the credit with the vendor.
+   as clean. The copy waits until someone has confirmed the credit with the vendor. An amount
+   within 3% counts as the same, and a second bill with the number of a *paid* invoice is still
+   a `duplicate_number`, credit note or not.
 4. `unmatched_credit`: nothing billed by that vendor before the credit, or less than the
    credit, or a named invoice that is missing, another vendor's, or over-credited.
    `duplicate_credit`: same vendor, amount and date as another credit.
@@ -1289,7 +1306,8 @@ Three checks, kept out of the web layer so they read like the policy they implem
    or accountants (`count_reviewers`). A company of one can't separate anything.
 2. `needs_second_approval(...)`: a review that releases payment (dismissed, or confirmed with
    action *pay*) of an invoice at or above `orgs.approval_threshold` needs a second person.
-   A credit note is exempt from that second sign-off.
+   Credit notes are included, by their absolute amount: accepting a false one is the first step
+   of "cancel, re-issue, get paid twice".
    `payment_decision()` keeps it at *review* until `reviews.approved_by` is set by
    `POST /approve/{id}`, which `check_approver` refuses to the reviewer and to whoever added
    it. `set_review` clears `approved_by`: an approval belongs to one decision.
@@ -1528,7 +1546,8 @@ that learns from their decisions."
   file. It deliberately doesn't edit invoices: those are the legal record of what was billed.
 - *What happens if the AI service is down?* Nothing important: explanations fall back to a
   template, and detection doesn't use it at all.
-- *How accurate is it?* 97% precision and 88% recall on synthetic data, which is an upper bound.
+- *How accurate is it?* 98.5% precision and 92.9% recall on the project's own synthetic data, which is
+  an upper bound. On separately written fraud schemes it catches 77% and 86%.
   It needs measuring on real labelled invoices.
 - *Why plain JavaScript and no framework?* A small app, no build step, and no third-party code,
   which allows a strict Content-Security-Policy.

@@ -18,6 +18,7 @@ from a known attachment in a PDF that has already passed the PDF reader's own li
 from __future__ import annotations
 
 import io
+import math
 import re
 from datetime import date
 
@@ -94,10 +95,7 @@ def _amount(el, currency: str | None = None) -> float | None:
     if currency:
         same = [c for c in candidates if (c.get("currencyID") or currency) == currency]
         candidates = same or candidates
-    try:
-        return round(float((candidates[0].text or "").strip()), 2)
-    except ValueError:
-        return None
+    return _number((candidates[0].text or "").strip())
 
 
 def _cii_date(el) -> str | None:
@@ -190,6 +188,9 @@ def _parse_cii(root) -> Data:
             if iban:
                 out["bank_account"] = re.sub(r"\s+", "", iban)
                 break
+        payer = _descendant(settlement, "PayerPartyDebtorFinancialAccount")
+        if payer is not None:                  # direct debit: the customer's own account
+            out["payer_account"] = _text(payer, "IBANID")
         reference = _path(settlement, "InvoiceReferencedDocument")
         if reference is not None:
             out["reference"] = _text(reference, "IssuerAssignedID")
@@ -236,6 +237,9 @@ def _parse_ubl(root) -> Data:
         if account:
             out["bank_account"] = re.sub(r"\s+", "", account)
             break
+    payer = _descendant(root, "PayerFinancialAccount")
+    if payer is not None:                      # direct debit: the customer's own account
+        out["payer_account"] = _text(payer, "ID")
     out["reference"] = _text(root, "BillingReference", "InvoiceDocumentReference", "ID")
     return _finish(out, type_code, total)
 
@@ -245,10 +249,12 @@ FATTURA_CREDIT = {"TD04", "TD08"}
 
 
 def _number(text: str | None) -> float | None:
+    """A plain decimal, or None. float() also takes "nan" and "1e999", which no invoice has."""
     try:
-        return round(float(text), 2) if text not in (None, "") else None
+        value = float(text) if text not in (None, "") else None
     except ValueError:
         return None
+    return round(value, 2) if value is not None and math.isfinite(value) and abs(value) < 1e12 else None
 
 
 def _parse_fattura(root) -> Data:
@@ -296,33 +302,57 @@ def _parse_fattura(root) -> Data:
     return _finish(out, "381" if type_code in FATTURA_CREDIT else type_code, total)
 
 
+def _differences(first: Data, other: Data) -> list[str]:
+    """Where a second set of data in the same file names another invoice, payee or sum."""
+    def key(value):
+        return re.sub(r"[^a-z0-9.]", "", str(value).lower())
+    out = []
+    for f, label in (("id", "invoice number"), ("amount", "total"), ("bank_account", "bank account"),
+                     ("date", "date"), ("currency", "currency"), ("kind", "document type"), ("vendor", "vendor")):
+        a, b = first.get(f), other.get(f)
+        if a not in (None, "") and b not in (None, "") and key(a) != key(b):
+            out.append(f"{label} {a} and {b}")
+    return out
+
+
 def from_pdf(data: bytes) -> Data | None:
-    """The e-invoice data embedded in a PDF (ZUGFeRD / Factur-X / XRechnung), or None."""
+    """The e-invoice data embedded in a PDF (ZUGFeRD / Factur-X / XRechnung), or None.
+
+    A file can carry several. The standard's own attachment is used, and ["disagree"] lists
+    where any other contradicts it."""
     try:
         from pypdf import PdfReader
     except ImportError:  # pragma: no cover - declared dependency
         return None
     try:
         reader = PdfReader(io.BytesIO(data))
-        names = list(reader.attachments.keys())[:MAX_ATTACHMENTS]
+        names = [n for n in reader.attachments.keys() if str(n).lower().endswith(".xml")]
     except Exception:
         return None
-    xml_names = [n for n in names if str(n).lower().endswith(".xml")]
-    xml_names.sort(key=lambda n: (PREFERRED_NAMES.index(n.lower()) if n.lower() in PREFERRED_NAMES else 99, n))
-    for name in xml_names:
+    names.sort(key=lambda n: (PREFERRED_NAMES.index(n.lower()) if n.lower() in PREFERRED_NAMES else 99, n))
+    chosen, disagree, read = None, [], 0
+    for name in names[:MAX_ATTACHMENTS]:
         try:
-            content = reader.attachments[name][0]
+            contents = list(reader.attachments[name])[:MAX_ATTACHMENTS]
         except Exception:
             continue
-        if len(content) > MAX_XML:
-            continue
-        try:
-            parsed = parse_xml(content)
-        except FileProblem:
-            continue           # a hostile attachment: read the page instead
-        if parsed and parsed.get("id") and parsed.get("amount") is not None:
-            return parsed
-    return None
+        for content in contents:
+            read += 1
+            if len(content) > MAX_XML or read > MAX_ATTACHMENTS:
+                continue
+            try:
+                parsed = parse_xml(content)
+            except FileProblem:
+                continue           # a hostile attachment: read the page instead
+            if not parsed or not parsed.get("id") or parsed.get("amount") is None:
+                continue
+            if chosen is None:
+                chosen = parsed
+            else:
+                disagree += _differences(chosen, parsed)
+    if disagree:
+        chosen["disagree"] = disagree[:8]
+    return chosen
 
 
 def looks_like_xml(data: bytes) -> bool:

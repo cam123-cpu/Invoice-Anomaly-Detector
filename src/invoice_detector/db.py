@@ -11,17 +11,21 @@ Use a connection pool (e.g. psycopg_pool) when you need more throughput.
 import hashlib
 import hmac
 import json
+import logging
+import re
 import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from .config import Settings
+from .controls import needs_second_approval
 from .crypto import Vault
-from .detection import Anomaly, Invoice
+from .detection import Anomaly, Invoice, _vendor_key
 from .decisions import ACTIONS, deciding_rule, suggested_action
 from .schema import ADDED_COLUMNS, POSTGRES_SECURITY, POSTGRES_TABLES, SQLITE_SCHEMA, USERNAME_INDEX
 from .security import RateLimitError, hash_password
@@ -52,12 +56,52 @@ class KeyMismatch(RuntimeError):
     """The encryption keys in the settings are not the ones this database was written with."""
 
 
+KEPT_FLAG = " (a later run no longer finds this; kept until someone reviews it)"
 SSO_ONLY = "!sso"  # stored instead of a password hash: this user signs in with single sign-on only
 SECURITY_FIELDS = ("totp_secret", "totp_enabled", "totp_last_step", "recovery_codes")
 
 
 def normalize_account(value: str) -> str:
-    return "".join(value.split()).upper()
+    """A bank account as the blind index sees it: letters and digits only, upper case.
+    "GB33-BUKB-2020-1555-5555-55", "gb33 bukb 2020 1555 5555 55" and "GB33BUKB20201555555555"
+    are one account, so the shared-account and new-account checks can't be dodged with
+    dashes, dots or spaces. Changing this changes every stored index: see
+    Database.reindex_bank_accounts."""
+    return re.sub(r"[^A-Z0-9]", "", unicodedata.normalize("NFKC", value).upper())
+
+
+# IBAN length for each country that uses IBANs (the ISO 13616 registry).
+IBAN_LENGTHS = {
+    "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22, "BI": 27,
+    "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DJ": 27, "DK": 18, "DO": 28,
+    "EE": 20, "EG": 29, "ES": 24, "FI": 18, "FK": 18, "FO": 18, "FR": 27, "GB": 22, "GE": 22, "GI": 23,
+    "GL": 18, "GR": 27, "GT": 28, "HR": 21, "HU": 28, "IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27,
+    "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LI": 21, "LT": 20, "LU": 20, "LV": 21, "LY": 25,
+    "MC": 27, "MD": 24, "ME": 22, "MK": 19, "MN": 20, "MR": 27, "MT": 31, "MU": 30, "NI": 28, "NL": 18,
+    "NO": 15, "OM": 23, "PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "RU": 33,
+    "SA": 24, "SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "SO": 23, "ST": 25, "SV": 28,
+    "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30,
+}
+
+
+def bank_account_problem(value: str | None) -> str | None:
+    """What is wrong with an account written as an IBAN, or None.
+
+    Only a value that starts like an IBAN of a country that uses them (two letters, two
+    digits) is checked; other account formats (US, Canadian, Australian...) are accepted
+    as they are. The message never contains the account itself."""
+    s = normalize_account(value or "")
+    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]+", s) or s[:2] not in IBAN_LENGTHS:
+        return None
+    if len(s) != IBAN_LENGTHS[s[:2]]:
+        return (f"the bank account is written as a {s[:2]} IBAN but has {len(s)} characters, "
+                f"not {IBAN_LENGTHS[s[:2]]}: mistyped or altered")
+    if int("".join(str(int(c, 36)) for c in s[4:] + s[:4])) % 97 != 1:
+        return f"the bank account is written as a {s[:2]} IBAN but its check digits are wrong: mistyped or altered"
+    return None
+
+
+BANK_INDEX_VERSION = "2"   # 2: indexes ignore punctuation, and bank_check is filled in
 
 
 def _now() -> str:
@@ -265,14 +309,26 @@ class Database:
     # ----- company settings -----
     def get_org(self, org_id: str) -> dict:
         with self._tx(org_id) as run:
-            rows = run("SELECT id, name, approval_threshold, require_2fa, ai_extraction FROM orgs WHERE id = ?",
-                       (org_id,))
+            rows = run("SELECT id, name, approval_threshold, require_2fa, ai_extraction, sso_domains FROM orgs "
+                       "WHERE id = ?", (org_id,))
         if not rows:
             raise KeyError(org_id)
         org = rows[0]
         org["require_2fa"] = bool(org["require_2fa"])
         org["ai_extraction"] = bool(org["ai_extraction"])
+        org["sso_domains"] = [d for d in (org["sso_domains"] or "").split(",") if d]
         return org
+
+    def set_sso_domains(self, org_id: str, domains: str) -> list[str]:
+        """Operator only (CLI, owner connection): the email domains whose people may sign in
+        to this company with single sign-on. Empty allows any domain, as before."""
+        cleaned = sorted({d.strip().lower().lstrip("@") for d in domains.split(",") if d.strip()})
+        for d in cleaned:
+            if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d):
+                raise ValueError(f"'{d}' is not an email domain (for example acme.com)")
+        with self._tx(org_id) as run:
+            run("UPDATE orgs SET sso_domains = ? WHERE id = ?", (",".join(cleaned) or None, org_id))
+        return cleaned
 
     def set_org_settings(self, org_id: str, approval_threshold: float | None = None,
                          require_2fa: bool | None = None, ai_extraction: bool | None = None) -> None:
@@ -399,9 +455,9 @@ class Database:
             bank_idx = vault.blind_index(normalize_account(bank_account))
         with self._tx(org_id) as run:
             run("INSERT INTO invoices (org_id, id, vendor, amount, invoice_date, bank_enc, "
-                "bank_idx, created_by, kind, reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "bank_idx, created_by, kind, reference, bank_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (org_id, inv_id, vendor, amount, invoice_date, bank_enc, bank_idx, created_by, kind,
-                 _reference(kind, reference)))
+                 _reference(kind, reference), bank_account_problem(bank_account)))
 
     def add_invoices(self, org_id: str, invoices: list[dict], created_by: str) -> list[str]:
         """Insert many invoices in one transaction. Returns the ids that were already
@@ -413,10 +469,12 @@ class Database:
             rows.append((org_id, inv["id"], inv["vendor"], inv["amount"], inv["date"],
                          vault.encrypt(bank, f"invoices.bank:{org_id}:{inv['id']}") if bank else None,
                          vault.blind_index(normalize_account(bank)) if bank else None, created_by,
-                         inv.get("kind") or "invoice", _reference(inv.get("kind"), inv.get("reference"))))
+                         inv.get("kind") or "invoice", _reference(inv.get("kind"), inv.get("reference")),
+                         bank_account_problem(bank)))
         existing = []
         query = ("INSERT INTO invoices (org_id, id, vendor, amount, invoice_date, bank_enc, bank_idx, "
-                 "created_by, kind, reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, id) DO NOTHING")
+                 "created_by, kind, reference, bank_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                 "ON CONFLICT (org_id, id) DO NOTHING")
         if self.is_postgres:
             query = query.replace("?", "%s")
         with self._tx(org_id):
@@ -468,12 +526,50 @@ class Database:
     def detection_inputs(self, org_id: str) -> list[Invoice]:
         with self._tx(org_id) as run:
             rows = run("SELECT i.id, i.vendor, i.amount, i.invoice_date, i.bank_idx, d.totals_issue, i.kind, i.reference, "
-                       "p.paid_at FROM invoices i "
+                       "p.paid_at, i.bank_check, r.verdict, r.deciding_rule, r.rules, r.approved_by, o.approval_threshold "
+                       "FROM invoices i JOIN orgs o ON o.id = i.org_id "
+                       "LEFT JOIN reviews r ON r.org_id = i.org_id AND r.invoice_id = i.id "
                        "LEFT JOIN documents d ON d.org_id = i.org_id AND d.invoice_id = i.id "
                        "LEFT JOIN payments p ON p.org_id = i.org_id AND p.invoice_id = i.id "
                        "WHERE i.org_id = ?", (org_id,))
+        reviewers = self.count_reviewers(org_id)
         return [Invoice(r["id"], r["vendor"], r["amount"], r["invoice_date"], r["bank_idx"], r["totals_issue"],
-                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None) for r in rows]
+                        r["kind"], r["reference"], (r["paid_at"] or "")[:10] or None, r["bank_check"], _bank_verdict(r, reviewers))
+                for r in rows]
+
+    # ----- bank account indexes -----
+    def bank_index_current(self) -> bool:
+        """Were the stored bank-account indexes built the way normalize_account builds them now?"""
+        with self._tx() as run:
+            rows = run("SELECT value FROM meta WHERE key = ?", ("bank_index_version",))
+        return bool(rows) and rows[0]["value"] == BANK_INDEX_VERSION
+
+    def reindex_bank_accounts(self) -> int:
+        """Rebuild every stored bank-account blind index and IBAN check from the encrypted
+        account, after normalize_account changed. Needs the encryption keys (ENCRYPTION_KEYS
+        and INDEX_KEY, as for any start) and, on PostgreSQL, the owner connection: the app
+        role cannot change invoices. `cli migrate` runs it; it is idempotent. Returns the
+        number of invoices whose index or check changed."""
+        changed = 0
+        for org in self.list_orgs():
+            org_id = org["id"]
+            vault = self.vault(org_id)
+            with self._tx(org_id) as run:
+                rows = run("SELECT id, bank_enc, bank_idx, bank_check FROM invoices "
+                           "WHERE org_id = ? AND bank_enc IS NOT NULL", (org_id,))
+                for r in rows:
+                    account = vault.decrypt(r["bank_enc"], f"invoices.bank:{org_id}:{r['id']}")
+                    idx, check = vault.blind_index(normalize_account(account)), bank_account_problem(account)
+                    if (idx, check) != (r["bank_idx"], r["bank_check"]):
+                        run("UPDATE invoices SET bank_idx = ?, bank_check = ? WHERE org_id = ? AND id = ?",
+                            (idx, check, org_id, r["id"]))
+                        changed += 1
+        with self._tx() as run:
+            run("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                ("bank_index_version", BANK_INDEX_VERSION))
+        if changed:
+            logging.getLogger("invoice_detector").warning("Re-indexed %d stored bank accounts.", changed)
+        return changed
 
     # ----- invoice documents -----
     def document_by_hash(self, org_id: str, sha256: str) -> dict | None:
@@ -498,11 +594,13 @@ class Database:
                 bank = r.get("bank_account")
                 inserted = self.conn.execute(mark(
                     "INSERT INTO invoices (org_id, id, vendor, amount, invoice_date, bank_enc, bank_idx, created_by, "
-                    "kind, reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, id) DO NOTHING"),
+                    "kind, reference, bank_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (org_id, id) DO NOTHING"),
                     (org_id, r["id"], r["vendor"], r["amount"], r["date"],
                      vault.encrypt(bank, f"invoices.bank:{org_id}:{r['id']}") if bank else None,
                      vault.blind_index(normalize_account(bank)) if bank else None, created_by,
-                     r.get("kind") or "invoice", _reference(r.get("kind"), r.get("reference")))).rowcount
+                     r.get("kind") or "invoice", _reference(r.get("kind"), r.get("reference")),
+                     bank_account_problem(bank))).rowcount
                 if not inserted:
                     skipped.append(r["id"])
                     continue
@@ -548,15 +646,77 @@ class Database:
         return {"documents": len(rows), "fields_corrected": corrected, "by_method": by_method}
 
     # ----- flags -----
-    def save_flags(self, org_id: str, anomalies: list[Anomaly]) -> None:
+    def save_flags(self, org_id: str, anomalies: list[Anomaly], checked=()) -> None:
+        """Make the stored flags exactly `anomalies` (the first one per invoice and rule), and
+        record `checked`: the ids of every invoice that detection run looked at. An invoice
+        that isn't recorded counts as unchecked, and is never ready to pay.
+
+        A medium or high flag on an unpaid invoice stays until a person reviews it, even when
+        a later run no longer finds it: otherwise a fraudster could add invoices until their
+        bank account looks like the vendor's usual one, and the earlier flags would lift
+        themselves. Low flags and the machine-learning one come and go with the ledger.
+        (Measured on clean ledgers: 8.1% of unpaid invoices held instead of 7.4%.)
+
+        Only the differences are written: a detection run over a large ledger usually finds
+        what the last one found, and rewriting every flag held the database (and so every
+        other company's requests) for seconds. A changed severity or detail is deleted and
+        inserted again, because the app role may not update flags."""
+        wanted: dict[tuple[str, str], tuple[str, str]] = {}
+        for a in anomalies:
+            wanted.setdefault((a.invoice_id, a.rule), (a.severity, a.detail))
+        reviewers = self.count_reviewers(org_id)
+        mark = (lambda q: q.replace("?", "%s")) if self.is_postgres else (lambda q: q)
         with self._tx(org_id) as run:
             if self.is_postgres:   # two servers detecting for the same company: one after the other
                 run("SELECT pg_advisory_xact_lock(hashtext(?))", ("flags:" + org_id,))
-            run("DELETE FROM anomalies WHERE org_id = ?", (org_id,))
-            for a in anomalies:
-                run("INSERT INTO anomalies (org_id, invoice_id, rule, severity, detail) "
-                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    (org_id, a.invoice_id, a.rule, a.severity, a.detail))
+            current = {(r["invoice_id"], r["rule"]): (r["severity"], r["detail"]) for r in
+                       run("SELECT invoice_id, rule, severity, detail FROM anomalies WHERE org_id = ?", (org_id,))}
+            gone = {key: value for key, value in current.items() if key not in wanted
+                    and value[0] != "low" and key[1] != "ml_outlier"}
+            if gone:
+                paid = {r["invoice_id"] for r in run("SELECT invoice_id FROM payments WHERE org_id = ?", (org_id,))}
+                seen = {r["invoice_id"]: set((r["rules"] or "").split(",")) for r in
+                        run("SELECT invoice_id, rules FROM reviews WHERE org_id = ?", (org_id,))}
+                accounts = {r["id"]: (_vendor_key(r["vendor"]), r["bank_idx"]) for r in
+                            run("SELECT id, vendor, bank_idx FROM invoices WHERE org_id = ?", (org_id,))}
+                # A person who accepts a vendor's account accepts it for all of that vendor's invoices.
+                accepted = {accounts[r["invoice_id"]] for r in run(
+                    "SELECT r.invoice_id, r.verdict, r.deciding_rule, r.rules, r.approved_by, i.amount, i.kind, "
+                    "o.approval_threshold FROM reviews r JOIN orgs o ON o.id = r.org_id "
+                    "JOIN invoices i ON i.org_id = r.org_id AND i.id = r.invoice_id WHERE r.org_id = ?", (org_id,))
+                    if _bank_verdict(r, reviewers) == "ok"}
+                for (inv, rule), (severity, detail) in gone.items():
+                    if rule == "bank_account_change" and accounts.get(inv) in accepted:
+                        continue
+                    if inv not in paid and rule not in seen.get(inv, ()):
+                        wanted[(inv, rule)] = (severity, detail if detail.endswith(KEPT_FLAG) else detail + KEPT_FLAG)
+            stale = [(org_id, inv, rule) for (inv, rule), value in current.items() if wanted.get((inv, rule)) != value]
+            fresh = [(org_id, inv, rule, sev, detail) for (inv, rule), (sev, detail) in wanted.items()
+                     if current.get((inv, rule)) != (sev, detail)]
+            cur = self.conn.cursor()
+            if stale:
+                cur.executemany(mark("DELETE FROM anomalies WHERE org_id = ? AND invoice_id = ? AND rule = ?"), stale)
+            if fresh:
+                cur.executemany(mark("INSERT INTO anomalies (org_id, invoice_id, rule, severity, detail) "
+                                     "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"), fresh)
+            checked = set(checked)
+            if checked:
+                known = {r["invoice_id"] for r in
+                         run("SELECT invoice_id FROM checked_invoices WHERE org_id = ?", (org_id,))}
+                now = _now()
+                new = [(org_id, i, now) for i in checked - known]
+                if new:
+                    cur.executemany(mark("INSERT INTO checked_invoices (org_id, invoice_id, checked_at) "
+                                         "VALUES (?, ?, ?) ON CONFLICT DO NOTHING"), new)
+
+    def unchecked_invoices(self, org_id: str) -> set[str]:
+        """Unpaid invoices no detection run has looked at yet."""
+        with self._tx(org_id) as run:
+            return {r["id"] for r in run(
+                "SELECT i.id FROM invoices i "
+                "LEFT JOIN checked_invoices c ON c.org_id = i.org_id AND c.invoice_id = i.id "
+                "LEFT JOIN payments p ON p.org_id = i.org_id AND p.invoice_id = i.id "
+                "WHERE i.org_id = ? AND c.invoice_id IS NULL AND p.invoice_id IS NULL", (org_id,))}
 
     def list_anomalies(self, org_id: str, limit: int | None = 200) -> list[dict]:
         """Flags for this company, highest severity first.
@@ -636,13 +796,16 @@ class Database:
 
     # ----- payments -----
     def mark_paid(self, org_id: str, invoice_ids: list[str], paid_by: str, reference: str | None = None,
-                  expected_flags: dict[str, frozenset] | None = None) -> list[str]:
+                  expected_flags: dict[str, frozenset] | None = None,
+                  expected_reviews: dict[str, tuple | None] | None = None) -> list[str]:
         """Record payment of these invoices. Returns the ids newly marked (already paid ones are skipped).
 
         expected_flags is what the "pay" decision was based on: {invoice id: its flagged rules}.
         They are read again inside this transaction (holding the same lock a detection run
         takes) and, if any differs, nothing is recorded and FlagsChanged is raised. Otherwise a
-        detection run landing between the decision and the payment would go unseen."""
+        detection run landing between the decision and the payment would go unseen.
+        expected_reviews ({invoice id: review_states() entry}) is checked the same way, so a
+        reviewer turning a release into "do not pay" at that moment is not overruled."""
         # One statement per invoice that does nothing if it is already paid, so two people
         # marking the same invoice at the same moment can't both succeed (or cause an error).
         marked = []
@@ -655,6 +818,9 @@ class Database:
                     if r["invoice_id"] in now:
                         now[r["invoice_id"]].add(r["rule"])
                 changed = [i for i in now if now[i] != set(expected_flags.get(i, ()))]
+                if expected_reviews is not None:
+                    states = self._review_states(run, org_id)
+                    changed += [i for i in now if i not in changed and states.get(i) != expected_reviews.get(i)]
                 if changed:
                     raise FlagsChanged(changed)
             for inv_id in dict.fromkeys(invoice_ids):
@@ -664,6 +830,17 @@ class Database:
                 if done:
                     marked.append(inv_id)
         return marked
+
+    def review_states(self, org_id: str) -> dict[str, tuple]:
+        """{invoice id: what its review says now}, to notice a review changed under a payment."""
+        with self._tx(org_id) as run:
+            return self._review_states(run, org_id)
+
+    @staticmethod
+    def _review_states(run, org_id: str) -> dict[str, tuple]:
+        return {r["invoice_id"]: (r["verdict"], r["action"], r["reviewer"], r["reviewed_at"], r["approved_by"])
+                for r in run("SELECT invoice_id, verdict, action, reviewer, reviewed_at, approved_by "
+                             "FROM reviews WHERE org_id = ?", (org_id,))}
 
     def unmark_paid(self, org_id: str, invoice_id: str) -> bool:
         with self._tx(org_id) as run:
@@ -717,6 +894,17 @@ class Database:
         with self._tx(org_id) as run:
             return run("SELECT at, username, action, detail FROM audit_log WHERE org_id = ? "
                        "ORDER BY id DESC LIMIT ?", (org_id, limit))
+
+
+def _bank_verdict(r: dict, reviewers: int) -> str | None:
+    """What people decided about an invoice's bank account ("ok", "fraud"), if that is what
+    their review was about. Accepting a large one counts once the second person has agreed."""
+    if "bank_account_change" not in (r["rules"] or "").split(",") and r["deciding_rule"] != "bank_account_change":
+        return None   # judged by every flag reviewed, not only the one named as the reason
+    if r["verdict"] == "confirmed":
+        return "fraud"
+    waiting = needs_second_approval(r["amount"], r["kind"], r["approval_threshold"], r["verdict"], "pay", reviewers)
+    return None if waiting and not r["approved_by"] else "ok"
 
 
 def _qualified(columns: str) -> str:

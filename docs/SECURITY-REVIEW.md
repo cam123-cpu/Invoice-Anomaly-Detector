@@ -103,6 +103,43 @@ Fixed in this change:
 
 Every item this pass left open was taken up in the fourth round above.
 
+## Red-team rounds, December 2026
+
+Three attack teams worked from the code (imports and documents, detection evasion, access and
+deployment), then a fresh team attacked the fixes. Every attack that worked is kept as a test:
+`tests/test_import_attacks.py`, `test_document_attacks.py`, `test_evasion.py`, `test_unchecked.py`,
+`test_hardening5.py`, `test_persistent_flags.py`.
+
+| Area | What an attacker could do | Fix |
+|---|---|---|
+| Controls | **Pay an invoice no detection run had looked at**: it showed as Ready to pay | Unchecked invoices are never payable, and are listed as "not checked yet" |
+| Controls | **Wash a flag off** by adding invoices until a mule account looked like the vendor's usual one | Medium and high flags stay until a person reviews them. Cost on clean ledgers: 8.1% of unpaid invoices held instead of 7.4% |
+| Controls | **Have a confirmed-fraud account trusted again** after one payment to it, or skip the fraud mark by choosing another reason for the confirmation | An account confirmed as fraud is held for every vendor that uses it. A real vendor whose account was quoted is cleared by one decision |
+| Controls | **Pay over a re-review** landing at the same moment | The payment re-reads flags and review inside its transaction |
+| Controls | Detection ran without its machine-learning check and said nothing | Startup and every run name any check that did not run |
+| Documents | **Hide a different total** in white, tiny, covered or off-page text, in hidden rows or sheets, behind a number format, or in an attached e-invoice that disagrees with the page | Text is checked against the rendered page; disagreements hold the invoice |
+| Documents | Turn a credit note into an invoice through AI reading | The document type is kept and reported |
+| Imports | Bank accounts shortened by Excel, mixed currencies, merge and row bombs (also renamed or UTF-16 sheets) | Refused with a message |
+| Detection | Second invoice to a new account, re-issued credit notes, extra fixed-fee bills, renamed or warmed-up fake vendors, bad amounts, very large ledgers | Rules fixed (details in HOW-IT-WORKS); each fix has a test |
+| Service | One company starving the others with slow files | Per-company limit on document readers |
+| Deployment | The app container held the database owner's login | It moved to a one-shot admin service; CI checks the app does not have it |
+
+**Detection, measured on fraud built by people other than the detector's author** (8 seeds):
+
+| | Before | After |
+|---|---|---|
+| Red team's holdout: fraud held | 68% | 77% |
+| Second holdout: fraud held | 55% | 86% |
+| Clean invoices held | 7.0 to 8.8% | 7.0 to 8.8% |
+
+Both "after" numbers flatter the detector a little: the fixes targeted some of the same schemes.
+The project's own `evaluate` numbers are an upper bound.
+
+**Still weak:** an old bill re-sent weeks later under a new number (12 to 25% caught), copies with
+a changed amount, small regular fake vendors, slow price creep, wrong currency (38%), and one small
+paid invoice still makes an account trusted. Scans whose text layer contradicts the picture only
+warn (holding them needs OCR). Unflagged invoices above the approval limit need no second person.
+
 ## Known limits that remain
 
 - Sign-in rate limits are kept in the database (keyed hashes, one atomic statement per attempt), so they hold across any number of app copies. An attacker can still lock a known username out for 15 minutes by guessing wrong five times; that is the trade the limiter makes.

@@ -21,21 +21,26 @@ sorts every invoice into Ready to pay, Review first, On hold and Do not pay.
 | Rule | Weight | Idea |
 |---|---|---|
 | `duplicate` | 0.80 | Same vendor + amount + date as an earlier invoice |
-| `bank_account_change` | 0.80 | Established vendor, first payment to a new bank account |
-| `shared_bank_account` | 0.70 | One bank account paid to several vendors |
+| `bank_account_change` | 0.80 | Any unpaid invoice from an established vendor to a bank account it has never been paid on, not only the first one |
+| `confusable_vendor_name` | 0.75 | A vendor name that looks the same as an existing vendor's but is written with other characters (Cyrillic or Greek letters, accents, a zero for an O): possible impersonation. Never fades below half its weight |
+| `shared_bank_account` | 0.70 | One bank account paid to several vendors (punctuation in the account number is ignored: `GB33-BUKB-...` is `GB33BUKB...`) |
 | `duplicate_number` | 0.70 | The vendor's invoice number seen before in another spelling (`INV-1001` / `INV1001`), with a new date or amount |
 | `amount_outlier` | 0.55–0.75 | Far above the vendor's own history (robust z-score on log amounts) |
 | `totals_mismatch` | 0.45 | The invoice's own line items, subtotal, tax and total don't agree (invoices read from documents) |
 | `credited_invoice` / `matched_credit` | 0.65 | An invoice and the credit note that cancels it in full (flagged as a pair) |
 | `duplicate_credit` | 0.50 | The same credit note recorded twice |
 | `unmatched_credit` | 0.45 | A credit note from a vendor with nothing (or less) billed, or naming an invoice that isn't on file, is another vendor's, or is already fully credited |
-| `reissued_invoice` | 0.35 | Same vendor and amount as an invoice a credit note cancelled: held until the credit is confirmed (high risk if the original was already paid) |
+| `reissued_invoice` | 0.35 | Same vendor and nearly the same amount (within 3%) as an invoice a credit note cancelled: held until the credit is confirmed (high risk if the original was already paid) |
 | `future_date` | 0.40 | Dated more than 7 days after today |
 | `sequential_numbers` | 0.30 | The vendor's invoices to you are numbered with no gaps: you may be its only customer (a shell company sign). A company-wide internal numbering is recognised and ignored |
 | `split_invoice` | 0.50 | Several invoices in a few days, each under the approval threshold, together over it |
-| `near_duplicate` | 0.50 | Same vendor + amount a few days apart |
-| `similar_vendor_name` | 0.50 | Vendor name almost identical to another vendor's |
-| `new_vendor_large` | 0.40 | Large invoice from a vendor with almost no history |
+| `near_duplicate` | 0.50 | Same vendor + amount a few days apart, or almost the same amount (within 1% or 1.00, whichever is more) on the same day or under a lightly edited invoice number. If one of the two was paid, the other is the copy, whatever its date |
+| `mixed_script_name` | 0.50 | A word in the vendor name mixes alphabets (Latin and Cyrillic letters in one word): real names don't |
+| `similar_vendor_name` | 0.50 | Vendor name almost identical to another vendor's, or the same once words like "Ltd" or "Group" are left out, or another vendor's name cut short |
+| `new_vendor_large` | 0.40 | Large invoice from a vendor with little history (its first two, or up to seven if it is over 5x the vendor's other invoices and 2x the company's usual one) |
+| `invalid_bank_account` | 0.45 | An IBAN whose check digits or length are wrong: a typo, or a made-up account. Stored as entered and flagged, never refused |
+| `no_bank_account` | 0.35 | No bank account on an invoice from a vendor that always shows one |
+| `not_checked` | 0.35 | A check could not be completed for this invoice (its amount is not a usable number, or the vendor has too many near-identical invoices to compare), so it waits for a person |
 | `ml_outlier` | 0.35 | Isolation Forest over amount, vendor deviation, timing and vendor history |
 | `below_threshold` | 0.20 | Just under the approval threshold |
 | `round_amount` | 0.15 | Round figures such as 4,000.00 |
@@ -163,24 +168,47 @@ text inside an invoice is treated as data, never as instructions.
 python -m invoice_detector.cli evaluate
 ```
 
-On 10 synthetic datasets (2,703 invoices, 17 planted cases each, covering every rule), at a
-risk cut-off of 30:
+On 10 synthetic datasets (2,703 invoices, 17 planted cases each), at a risk cut-off of 30:
 
 | Metric | Result |
 |---|---|
-| Precision | 96.6% |
-| Recall | 93.3% |
-| Top-k hit rate | 96.7% |
-| Per-rule recall | 100% for all eighteen planted rules |
+| Precision | 98.5% |
+| Recall | 92.9% |
+| Top-k hit rate | 98.6% |
+| Per-rule recall | 100% for the 18 rules that have planted cases |
 
-The misses are invoices whose only signal is a low-weight one (a round amount or a weekend
-date), which score below the cut-off by design. One scheme now counts once, so a bank-account
-change that is also a shared account scores 80 rather than 94, and the headline precision is
-a little lower than a version that double-counted those rules.
+Eight rules have no planted case, so these figures say nothing about them:
+`confusable_vendor_name`, `mixed_script_name`, `invalid_bank_account`, `duplicate_credit`,
+`totals_mismatch`, `ml_outlier`, `no_bank_account` and `not_checked`. The misses are invoices
+whose only signal is a low-weight one (a round amount or a weekend date), which score below the
+cut-off by design.
 
-**These numbers are an upper bound, and a generous one.** The anomalies were injected by the
-same code that detects them. Clean rows are forced onto weekdays, and a round thousand in the
-clean data is nudged by 0.37 so it cannot flag. On one messy ledger of 34 invoices
+**These numbers are an upper bound, and a generous one.** The anomalies were planted by the
+same author as the rules that find them, and the clean rows were shaped not to trip those rules.
+Two test sets written separately, to imitate how fraud is actually done, give a much lower
+figure. "Caught" means every fraudulent invoice of the scheme is held for a person:
+
+| Test set (seeds 1-8) | Fraud caught before the December 2026 fixes | After | Clean invoices held, before → after |
+|---|---|---|---|
+| Red team's, 23 schemes, 368 cases | 68% | **77%** | 8.8% → 8.8% |
+| Second set, 19 schemes, 304 cases | 55% | **86%** | 7.4% → 7.0% (unpaid ones: 6.7% → 6.7%) |
+
+Read those with care too. They are synthetic. The fixes were designed after seeing the first
+set and the schemes in the second overlap with the holes being fixed, so the "after" figures
+flatter the detector; the second set was also written by whoever then wrote the fixes, before
+writing them. Still missed, mostly or always:
+
+- a copy of an old bill sent weeks later under a new number (12-25% caught). A rule for it was
+  tried and left out: it held 2.9% more of the genuine unpaid invoices;
+- a copy with the amount changed by more than about 1%, or under an unrelated number on another day (12-50%);
+- a fake vendor sending small, regular invoices, and prices that creep up slowly (0%);
+- an amount in the wrong currency (38%).
+
+**Mark invoices as paid.** The bank-account and duplicate checks trust what was paid. For a
+vendor with nothing marked paid, they can only trust the account on most of its invoices, and
+someone who sends more invoices than the real vendor can win that vote.
+
+On one messy ledger of 34 invoices
 (`cli evaluate-adversarial`: a round retainer, a Saturday vendor, a weekly fixed fee, a second
 copy off by float dust, the same vendor in two capitalizations, and a real problem hidden
 inside each routine: a duplicate retainer, an off-schedule extra fee, a bank change on a

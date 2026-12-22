@@ -82,7 +82,8 @@ What runs:
 | Service | Image | Job |
 |---|---|---|
 | `caddy` | `caddy:2` | HTTPS on 443, gets and renews a Let's Encrypt certificate automatically, redirects HTTP to HTTPS |
-| `app` | built from `Dockerfile` | On start, runs `migrate` (tables, row-level security, key check), then serves on port 8000, reachable only by Caddy |
+| `admin` | built from `Dockerfile` | On every start, runs `migrate` once (tables, row-level security, key check) with the database owner's login, then exits |
+| `app` | the same image | Serves on port 8000, reachable only by Caddy. Never holds the owner's login |
 | `db` | `postgres:16` | The data, on the `db-data` volume; not exposed outside the server |
 | `backup` | `postgres:16` | `pg_dump` every 24 hours into `./backups/`, keeps 14 days |
 
@@ -93,7 +94,7 @@ domain from then on, and redirects any plain-HTTP request it receives to HTTPS
 ### 3. First company and administrator
 
 ```bash
-C="docker compose -f docker-compose.prod.yml exec app python -m invoice_detector.cli"
+C="docker compose -f docker-compose.prod.yml run --rm admin"
 $C create-org "Your Company"
 $C create-user "Your Company" you@yourcompany.com admin     # asks for a password
 ```
@@ -107,10 +108,22 @@ and add the rest of the team.
 
 ```bash
 git pull
-docker compose -f docker-compose.prod.yml up -d --build app
+docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-The app runs `migrate` on start; it only adds what is missing, so it is safe to run every time.
+The `admin` service runs `migrate` before the app starts; it only adds what is missing, so it is safe to run every time.
+
+**Upgrading to the version that ignores punctuation in bank account numbers.** Bank accounts
+are matched by a keyed fingerprint ("blind index"). Older versions kept dashes, dots and
+slashes in it, so `GB33-BUKB-2020-1555-5555-55` and `GB33BUKB20201555555555` counted as two
+accounts. `migrate` rebuilds every stored fingerprint once (it records that it has, and
+skips the work after that). It decrypts each account to do so, so it needs the same
+`ENCRYPTION_KEYS` and `INDEX_KEY` as the running app, plus `DATABASE_ADMIN_URL`; on option
+A the `admin` service already has all three. Until it has run, the app logs a warning on
+start and detection compares accounts the old way. You can run it on its own with
+`docker compose -f docker-compose.prod.yml run --rm admin reindex-bank-accounts`. Expect flags on the first detection
+run afterwards: accounts that were really shared, or IBANs whose check digits are wrong
+(`invalid_bank_account`), become visible.
 
 ### Automatic security updates
 
@@ -186,7 +199,9 @@ Steps, whichever cloud:
    on the platform), with `DATABASE_ADMIN_URL` = the database's admin login,
    `APP_DB_PASSWORD` = the `invoice_app` password, plus the three keys:
    `python -m invoice_detector.cli migrate`. This creates the tables, the limited
-   `invoice_app` role and the row-level-security policies.
+   `invoice_app` role and the row-level-security policies. After an upgrade it also
+   rebuilds the bank-account fingerprints once (see *Updating to a new version* above),
+   which is why it needs the keys.
 4. **Deploy the container** with these settings, secrets coming from the secrets manager:
 
    ```
@@ -218,6 +233,19 @@ same image works too; if you build your own image, install `tesseract-ocr` and t
 
 Uploaded files are read in a separate, short-lived process with a 45-second limit and (on Linux)
 a 2 GB memory limit, so a broken file can't hang the app. Leave `DOC_ISOLATION` at its default.
+Spreadsheets for the annotated Excel export are written the same way. At most
+`ISOLATION_MAX_PROCESSES` readers run at once in each app process (default: the number of
+processors); more uploads wait their turn, and the 45 seconds count from when the request
+arrived, so a waiting upload is told the server is busy rather than waiting for ever. The limit
+is per process: with `WEB_CONCURRENCY` or several copies of the app, multiply. Each company may
+read 300 files and export 30 annotated workbooks in ten minutes. A workbook is refused if all
+its sheets together hold more than 250,000 rows or 2.5 million cells, or unpack to more than
+100 MB.
+
+**Number formats.** `1.250` is 1,250 in Germany and 1.25 in the US. The importer now decides
+per column: if any value settles it (`12,50`, or `1,250.00`), the whole column is read that way.
+If nothing does, it reads the old way (a point is a decimal point) and says so, and the person
+importing can choose *Number format* on the upload screen.
 
 **How well it reads.** E-invoices (ZUGFeRD, Factur-X, XRechnung, UBL / PEPPOL, FatturaPA) are
 read exactly from their data. Other invoices in English, German, French, Dutch, Spanish and
@@ -255,7 +283,7 @@ Useful commands:
 D="docker compose -f docker-compose.prod.yml"
 $D exec backup bash /backup.sh once                                   # back up now
 $D exec backup bash /backup.sh restore /backups/invoices-<time>.dump  # restore
-$D exec app python -m invoice_detector.cli migrate                    # always after a restore
+$D run --rm admin migrate                                             # always after a restore
 ```
 
 `migrate` after a restore puts back the `invoice_app` permissions and row-level-security
@@ -355,6 +383,19 @@ SSO signs a person in only if an admin has already added them, with their work e
 username (Settings → *Add a person*). Tick *Single sign-on only* to create them with no
 password at all. Someone who isn't on the list is turned away even if their Microsoft or
 Google sign-in succeeds; removing them from your directory also stops them signing in here.
+
+**Limit SSO to your own email domains (recommended).** By default a person's SSO address can
+be at any domain: if an admin adds `someone@gmail.com`, that Google account can sign in. With
+the generic OpenID Connect provider this also means any account the provider will vouch for.
+To allow only your company's addresses:
+
+```bash
+python -m invoice_detector.cli set-sso-domains "Acme Inc" acme.com,acme.co.uk
+python -m invoice_detector.cli set-sso-domains "Acme Inc"          # back to any domain
+```
+
+Refused sign-ins are recorded as `login_refused` in the activity log. Password sign-in is not
+affected.
 
 ### Password-reset emails
 

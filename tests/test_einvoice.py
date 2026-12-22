@@ -213,6 +213,10 @@ class EmbeddedDataTests(unittest.TestCase):
         _, _, doc = next(s for s in doc_samples.sample_docs() if s[0].endswith(".pdf"))
         t = doc.truth()
         xml = cii(id=t["id"], total=f"{t['amount']:.2f}", net=f"{t['amount']:.2f}", tax="0.00")
+        for was, now in ((b"Lieferant GmbH", t["vendor"].encode()), (b"20260305", t["date"].replace("-", "").encode()),
+                         (b"DE89 3704 0044 0532 0130 00", (t.get("bank_account") or "").encode()),
+                         (b">EUR<", f">{read_document('x.pdf', pdf_with(b'<a/>')[0]).currency}<".encode())):
+            xml = xml.replace(was, now)
         data, _ = pdf_with(xml)
         ex = read_document("x.pdf", data)
         self.assertTrue(ex.method.startswith("E-invoice data"))

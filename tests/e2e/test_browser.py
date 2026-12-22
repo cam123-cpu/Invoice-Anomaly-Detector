@@ -46,7 +46,7 @@ def messy_excel() -> bytes:
     ws.append(["Invoice #", "Supplier", "Invoice Date", "Total", "IBAN", "Memo"])
     ws.append(["Q1-001", "Northwind Traders", datetime(2026, 2, 3), 1250.0, "GB33 BUKB 2020 1555 5555 55", "Feb"])
     ws.append(["Q1-002", "Northwind Traders", "17/02/2026", "$1,250.00", "GB33 BUKB 2020 1555 5555 55", "dup"])
-    ws.append(["Q1-003", XSS_VENDOR, "18/02/2026", "980,00", "", "xss"])
+    ws.append(["Q1-003", XSS_VENDOR, "18/02/2026", "$980.00", "", "xss"])
     ws.append(["Q1-004", "Contoso Ltd", "not a date", 300, "", "bad"])
     ws.append(["Q1-005", "Northwind Traders", datetime(2026, 2, 3), 1250.0, "GB33 BUKB 2020 1555 5555 55", "exact dup"])
     ws.append([None, "TOTAL", None, 5030.0, None, None])
@@ -145,7 +145,10 @@ class BrowserTest(unittest.TestCase):
         cls.pw.stop()
         for process in (cls.server, cls.idp):
             if process:
-                process.terminate()
+                if os.name == "nt":   # a venv's python.exe is a launcher: stop the real server under it too
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+                else:
+                    process.terminate()
                 process.wait(10)
         cls.tmp.cleanup()
 
@@ -282,7 +285,10 @@ class BrowserTest(unittest.TestCase):
             p.click("button:text('Download Excel')")
         report = xlsx(dl.value.path())["Review queue"]
         self.assertEqual([c.value for c in report[1]][:3], ["Risk", "Invoice", "Vendor"])
-        self.assertEqual(report.cell(2, 2).value, "INV-0245")  # highest risk first
+        # Highest risk first. INV-0249, confirmed above, quoted another vendor's bank account, so that
+        # vendor's invoices are held until a person accepts the account; INV0191 has a second flag as well.
+        self.assertEqual(report.cell(2, 2).value, "INV0191")
+        self.assertIn("confirmed as fraud on INV-0249", str([c.value for c in report[2]]))
         p.fill("input[type=search]", "Q1-")
         p.wait_for_selector("td.mono:text-is('Q1-005')")
         self.assertIn("Duplicate", p.inner_text("tr:has(td.mono:text-is('Q1-005'))"))
@@ -551,7 +557,7 @@ class BrowserTest(unittest.TestCase):
         p.click("button:text('Run detection')")
         p.wait_for_selector("tbody tr.clickable")
         big = p.evaluate("""async () => {
-            const r = await fetch('/review-queue', {headers: {'X-Requested-With': 'fetch'}});
+            const r = await fetch('/review-queue?limit=500', {headers: {'X-Requested-With': 'fetch'}});
             const q = await r.json();
             return q.find((i) => i.status === 'open' && i.amount >= 10000 && i.kind !== 'credit'
                               && !['INV-0249', 'INV-0255'].includes(i.invoice_id)).invoice_id;

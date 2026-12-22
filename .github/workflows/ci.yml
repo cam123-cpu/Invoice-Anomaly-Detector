@@ -21,8 +21,8 @@ jobs:
           - os: windows-2025
             python-version: "3.12"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -86,8 +86,8 @@ jobs:
       TEST_DATABASE_URL: postgresql://invoice_app:app-pw@localhost:5432/invoices
       REQUIRE_POSTGRES: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -114,8 +114,8 @@ jobs:
     name: browser test (real server, Chromium)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -131,7 +131,7 @@ jobs:
         run: pytest tests/e2e -v -rs
       - name: Keep the screenshots
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: web-app-screenshots
           path: e2e-shots/
@@ -141,7 +141,7 @@ jobs:
     name: docker build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: docker build -t invoice-detector .
 
   production-stack:
@@ -151,8 +151,8 @@ jobs:
       DOMAIN: localhost
       COMPOSE: docker compose -f docker-compose.prod.yml
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
       - name: Generate secret files
@@ -183,12 +183,16 @@ jobs:
       - name: No secret is visible in the app's environment
         run: |
           ! $COMPOSE exec -T app env | grep -E '^(SECRET_KEY|ENCRYPTION_KEYS|INDEX_KEY|DATABASE_URL)='
+      - name: The web app does not hold the database owner's login
+        run: |
+          $COMPOSE exec -T app ls /run/secrets
+          ! $COMPOSE exec -T app sh -c 'ls /run/secrets; env' | grep -iE 'admin_url|app_db_password|postgres_password'
       - name: Create a company and sign in
         run: |
-          $COMPOSE exec -T app python -m invoice_detector.cli create-org "CI Company"
-          $COMPOSE exec -T app python -m invoice_detector.cli seed "CI Company"
+          $COMPOSE run --rm -T admin create-org "CI Company"
+          $COMPOSE run --rm -T admin seed "CI Company"
           printf 'ci-password-123456\nci-password-123456\n' | \
-            $COMPOSE exec -T app python -m invoice_detector.cli create-user "CI Company" ci.admin admin
+            $COMPOSE run --rm -T admin create-user "CI Company" ci.admin admin
           curl -skf https://localhost/login -H 'content-type: application/json' \
             -d '{"username":"ci.admin","password":"ci-password-123456"}' | grep -q access_token
       - name: Scale to three copies; they share one set of rate limits
@@ -227,8 +231,8 @@ jobs:
           file=$(ls backups/*.dump | tail -1)
           $COMPOSE exec -T db psql -U postgres -d invoices -c "TRUNCATE invoices CASCADE"
           $COMPOSE exec -T backup bash /backup.sh restore "/backups/$(basename "$file")"
-          $COMPOSE exec -T app python -m invoice_detector.cli migrate
-          $COMPOSE exec -T app python -m invoice_detector.cli detect "CI Company" | tee detect.txt
+          $COMPOSE run --rm -T admin migrate
+          $COMPOSE run --rm -T admin detect "CI Company" | tee detect.txt
           grep -q 'INV-' detect.txt
       - name: Logs
         if: failure()
@@ -238,8 +242,8 @@ jobs:
     name: real invoices (reading accuracy on documents nobody here designed)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -259,12 +263,14 @@ jobs:
     name: secret scan (whole git history)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0   # every commit, not just the latest: a deleted secret is still in history
       - name: gitleaks
         run: |
-          docker run --rm -v "$PWD:/repo" --entrypoint sh zricethezav/gitleaks:v8.18.4 -c \
+          # Pinned by digest (the v8.18.4 image on GitHub's registry): a re-pushed tag can't change it.
+          docker run --rm -v "$PWD:/repo" --entrypoint sh \
+            ghcr.io/gitleaks/gitleaks:v8.18.4@sha256:75bdb2b2f4db213cde0b8295f13a88d6b333091bbfbf3012a4e083d00d31caba -c \
             'git config --global --add safe.directory /repo &&
              gitleaks detect --source /repo --config /repo/.gitleaks.toml --redact --verbose --exit-code 1'
 
@@ -273,9 +279,12 @@ jobs:
     name: dependency audit (known vulnerabilities fail the build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install -e . pip-audit
-      - run: pip-audit
+      # Every optional part people install (PostgreSQL driver, OCR, test tools), not just the base.
+      - run: pip install -e ".[postgres,ocr,dev]" pip-audit
+      # CVE-2026-137940 (Pillow ImageMath divide crash) has no fixed release on PyPI yet (13.1.0).
+      # The app never calls ImageMath: Pillow only opens scans for OCR. Remove this once 13.1.0 ships.
+      - run: pip-audit --ignore-vuln CVE-2026-137940

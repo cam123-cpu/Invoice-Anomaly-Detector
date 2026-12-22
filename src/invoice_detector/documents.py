@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextvars
 import io
+import math
 import re
 import shutil
 import unicodedata
@@ -36,6 +37,10 @@ MAX_PAGES = 5            # an invoice longer than this is almost certainly somet
 MAX_CELLS = 20_000       # Excel: enough for any invoice form
 MAX_IMAGE_PIXELS = 40_000_000
 MIN_PDF_TEXT = 20        # fewer characters than this on a PDF page: it's a scan
+MAX_PDF_CHARS = 60_000   # characters in one PDF, hidden ones included
+TINY = 2.5               # points; the smallest legible print is about 4
+MAX_MERGED = 2_000       # merged ranges (or link ranges) on one Excel sheet...
+MAX_MERGED_AREA = 200_000   # ...and the cells they cover: openpyxl builds an object for every one
 
 FIELDS = ("id", "vendor", "date", "amount", "bank_account")
 REQUIRED = ("id", "vendor", "date", "amount")
@@ -115,6 +120,8 @@ def money(value) -> float | None:
     if isinstance(value, bool) or (isinstance(value, str) and len(value) > MAX_VALUE_TEXT):
         return None
     if isinstance(value, (int, float)):
+        if not math.isfinite(value) or abs(value) >= 1e12:
+            return None
         if value < 0 and _CREDIT_NOTE.get():
             value = -value
         return round(float(value), 2) if value >= 0 else None
@@ -1144,26 +1151,120 @@ def kind_of(filename: str, data: bytes) -> str:
     return "unknown"
 
 
-def boxes_from_xlsx(data: bytes) -> list[Box]:
+_guard_installed = False
+
+
+def _guard_ranges() -> None:
+    """Refuse merged ranges and link ranges that cover huge areas, before openpyxl expands them.
+
+    openpyxl makes one object per cell a range covers, so a 5 KB file with one merge of
+    A5:XFD1048576 asks for 17 billion. The check sits inside openpyxl's own reader, at the
+    moment it has parsed the ranges: looking for the tags in the raw file instead could be
+    dodged with another encoding or an oddly named part."""
+    global _guard_installed
+    if _guard_installed:
+        return
+    from openpyxl.utils import range_boundaries
+    from openpyxl.worksheet._reader import WorksheetReader
+    merges, links = WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks
+
+    def check(refs) -> None:
+        area = count = 0
+        for ref in refs:
+            count += 1
+            for part in str(ref or "").split():
+                c1, r1, c2, r2 = range_boundaries(part)
+                area += ((c2 or 16_384) - (c1 or 1) + 1) * ((r2 or 1_048_576) - (r1 or 1) + 1)
+            if count > MAX_MERGED or area > MAX_MERGED_AREA:
+                raise FileProblem("This Excel file merges (or links) far more cells than an invoice needs. "
+                                  "Copy the invoice into a new workbook and upload that.")
+
+    def bind_merged_cells(self):
+        if self.parser.merged_cells:
+            check(m.ref for m in self.parser.merged_cells.mergeCell)
+        return merges(self)
+
+    def bind_hyperlinks(self):
+        check(h.ref for h in self.parser.hyperlinks.hyperlink if ":" in str(h.ref))
+        return links(self)
+
+    WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks = bind_merged_cells, bind_hyperlinks
+    _guard_installed = True
+
+
+def _open_xlsx(data: bytes):
     from openpyxl import load_workbook
     _check_xlsx(data)
+    _guard_ranges()
     try:
-        wb = load_workbook(io.BytesIO(data), data_only=True)
+        return load_workbook(io.BytesIO(data), data_only=True)
     except Exception as exc:
+        reason: BaseException | None = exc           # openpyxl wraps what _guard_ranges raised
+        while reason is not None and not isinstance(reason, FileProblem):
+            reason = reason.__cause__ or reason.__context__
+        if reason is not None:
+            raise reason from None
         raise FileProblem("This Excel file could not be opened. Re-save it as .xlsx.") from exc
-    ws = next((w for w in [wb.active, *wb.worksheets] if w is not None and w.max_row and w.max_column), wb.active)
-    widths = {}
+
+
+def _shown_differently(cell) -> str | None:
+    """What Excel shows instead of the cell's own number, if a number format changes it.
+    A format can hold fixed text ("$1,190.00" in quotes) or nothing at all (;;;), so what a
+    person sees need not be what the cell holds."""
+    if not isinstance(cell.value, (int, float)) or isinstance(cell.value, bool):
+        return None
+    fmt = str(cell.number_format or "General")
+    if fmt in ("General", "@"):
+        return None
+    sections = fmt.split(";")
+    section = sections[0]
+    if cell.value < 0 and len(sections) > 1:
+        section = sections[1]
+    elif cell.value == 0 and len(sections) > 2:
+        section = sections[2]
+    section = re.sub(r"\[[^\]]*\]", "", section)                      # colours, conditions, locales
+    literal = "".join(a or b for a, b in re.findall(r'"([^"]*)"|\\(.)', section)).strip()
+    rest = re.sub(r'"[^"]*"|\\.|[_*].', "", section)
+    if not re.search(r"[0#?]|general|[ymdhs]", rest, re.I):
+        return f'"{literal}"' if literal else "nothing"
+    if re.search(r"\d", literal):
+        return f'"{literal}" beside it'
+    if re.search(r"[0#?],+(?![0#?,])", rest):
+        return "a rounded number of thousands"
+    return None
+
+
+def _invisible_ink(cell) -> bool:
+    """White (or almost white) text on an unfilled cell."""
+    colour = cell.font.color if cell.font else None
+    if colour is None or (cell.fill and cell.fill.fill_type):
+        return False
+    if colour.type == "theme":
+        return colour.theme == 0 and not colour.tint
+    if colour.type == "indexed":
+        return colour.indexed in (1, 9)
+    rgb = str(colour.rgb or "")[-6:]
+    return bool(re.fullmatch(r"[0-9A-Fa-f]{6}", rgb)) and all(int(rgb[i:i + 2], 16) >= 0xF0 for i in (0, 2, 4))
+
+
+def _sheet_boxes(ws) -> tuple[list[Box], list[Box], list[tuple]]:
+    """(cells a person sees, hidden cells, [(cell, what it shows instead of its number)])."""
+    from openpyxl.utils import column_index_from_string, get_column_letter
+    widths, hidden_cols = {}, set()
     for letter, dim in ws.column_dimensions.items():
         if dim.width:
             widths[letter] = dim.width
-    from openpyxl.utils import get_column_letter
+        if dim.hidden:
+            first = dim.min or column_index_from_string(letter)
+            hidden_cols.update(range(first, min(dim.max or first, 60) + 1))
+    hidden_rows = {n for n, dim in ws.row_dimensions.items() if dim.hidden or (dim.ht is not None and dim.ht < 2)}
     col_x = [0.0]
     for c in range(1, min(ws.max_column, 60) + 2):
         col_x.append(col_x[-1] + widths.get(get_column_letter(c), 9.0) * 7)
     merged = {}
     for rng in ws.merged_cells.ranges:
-        merged[(rng.min_row, rng.min_col)] = rng.max_col
-    boxes, seen = [], 0
+        merged[(rng.min_row, rng.min_col)] = min(rng.max_col, len(col_x) - 1)
+    boxes, hidden, disguised, seen = [], [], [], 0
     for row in ws.iter_rows(max_row=min(ws.max_row, 400), max_col=min(ws.max_column, 60)):
         for cell in row:
             if cell.value is None or (isinstance(cell.value, str) and not cell.value.strip()):
@@ -1182,10 +1283,38 @@ def boxes_from_xlsx(data: bytes) -> list[Box]:
                 text = str(value)
             last_col = merged.get((cell.row, cell.column), cell.column)
             size = float(cell.font.sz or 11) if cell.font else 11.0
+            tiny = size < TINY
             if cell.font and cell.font.b:
                 size *= 1.15
             y = (cell.row - 1) * 20.0
-            boxes.append(Box(text.strip(), col_x[cell.column - 1], y, col_x[last_col], y + 15.0, 0, size, value))
+            box = Box(text.strip(), col_x[cell.column - 1], y, col_x[last_col], y + 15.0, 0, size, value)
+            shown = _shown_differently(cell)
+            if tiny or shown == "nothing" or cell.row in hidden_rows or cell.column in hidden_cols or _invisible_ink(cell):
+                hidden.append(box)
+                continue
+            if shown:
+                disguised.append((box, shown))
+            boxes.append(box)
+    return boxes, hidden, disguised
+
+
+def boxes_from_xlsx(data: bytes, notes: dict | None = None) -> list[Box]:
+    """The cells a person sees on the invoice's sheet. notes (if given) collects what else the
+    file holds: see _apply_notes."""
+    wb = _open_xlsx(data)
+    visible = [w for w in wb.worksheets if w.sheet_state == "visible"] or list(wb.worksheets)
+    ordered = [w for w in visible if w is wb.active] + [w for w in visible if w is not wb.active]
+    ws = next((w for w in ordered if any(v is not None for r in w.iter_rows(max_row=400, max_col=60, values_only=True)
+                                         for v in r)), None)
+    if ws is None:
+        return []
+    boxes, hidden, disguised = _sheet_boxes(ws)
+    if notes is not None:
+        notes["hidden"], notes["disguised"], notes["sheets"] = hidden, disguised, []
+        for other in [w for w in wb.worksheets if w is not ws][:8]:
+            cells = _sheet_boxes(other)[0]
+            if cells and len(cells) <= MAX_BOXES:
+                notes["sheets"].append((other.title, other in visible, cells))
     return boxes
 
 
@@ -1227,24 +1356,218 @@ def _box(words: list[dict], page: int) -> Box:
                max(float(w.get("size") or 0) for w in words))
 
 
-def boxes_from_pdf(data: bytes, ocr: bool = True) -> tuple[list[Box], str]:
+# ------------------------------------------------------------------ what a person can see
+# A PDF can hold text nobody sees: outside the visible part of the page, drawn "invisible",
+# in white, in half-point type, or under a white box. A reader that trusts the text layer can
+# be fed a total or a bank account that isn't on the page a person approves. So every
+# character is checked against a picture of the page, and only what shows is read.
+INK = 40                 # how much darker or lighter (0-255) than its surroundings ink has to be
+
+
+def _page_layout(page) -> None:
+    """Lay the page out with each character's text rendering mode kept (as its `tag`):
+    pdfminer reads the mode ("3 Tr" is invisible) but doesn't pass it on."""
+    from pdfminer.pdfinterp import PDFPageInterpreter
+    from pdfplumber.page import PDFPageAggregatorWithMarkedContent
+
+    class Device(PDFPageAggregatorWithMarkedContent):
+        mode = 0
+
+        def render_string(self, textstate, *args, **kwargs):
+            self.mode = getattr(textstate, "render", 0)
+            return super().render_string(textstate, *args, **kwargs)
+
+        def tag_cur_item(self):
+            super().tag_cur_item()
+            if self.cur_item._objs:
+                self.cur_item._objs[-1].tag = f"mode{self.mode}"
+
+    device = Device(page.pdf.rsrcmgr, pageno=page.page_number, laparams=page.pdf.laparams)
+    PDFPageInterpreter(page.pdf.rsrcmgr, device).process_page(page.page_obj)
+    page._layout = device.get_result()
+
+
+def _pictures(document, index: int, page):
+    """The page as a person sees it, in grey: (without notes and stamps, with them, scale).
+    None if it can't be drawn."""
+    import numpy as np
+    crop = page.cropbox
+    width, height = crop[2] - crop[0], crop[3] - crop[1]
+    if document is None or width <= 0 or height <= 0:
+        return None
+    scale = min(3.0, 2400 / max(width, height))
+
+    def draw(notes: bool):
+        image = document[index].render(scale=scale, may_draw_forms=False, draw_annots=notes).to_pil().convert("L")
+        return np.asarray(image, dtype=np.int16)
+    try:
+        plain = draw(False)
+        return plain, (draw(True) if page.page_obj.annots else plain), scale
+    except Exception:
+        return None
+
+
+def _luminance(char: dict) -> float | None:
+    colour, space = char.get("non_stroking_color"), str(char.get("ncs") or "")
+    if not colour or not all(isinstance(c, (int, float)) for c in colour) \
+            or space in ("Separation", "DeviceN", "Pattern", "Indexed", "Lab"):
+        return None
+    if len(colour) == 1:
+        level = colour[0]
+    elif len(colour) == 3:
+        level = 0.299 * colour[0] + 0.587 * colour[1] + 0.114 * colour[2]
+    elif len(colour) == 4:
+        level = (1 - min(1, 0.299 * colour[0] + 0.587 * colour[1] + 0.114 * colour[2])) * (1 - colour[3])
+    else:
+        return None
+    return max(0.0, min(1.0, level)) * 255
+
+
+def _cut(picture, char: dict, crop, scale: float):
+    x0, x1 = (char["x0"] - crop[0]) * scale, (char["x1"] - crop[0]) * scale
+    y0, y1 = (char["top"] - crop[1]) * scale, (char["bottom"] - crop[1]) * scale
+    return picture[max(0, int(y0)):max(0, math.ceil(y1)), max(0, int(x0)):max(0, math.ceil(x1))]
+
+
+def _no_ink(patch, char: dict) -> bool:
+    """Nothing shows where this character is drawn, or what shows isn't it (its own colour is
+    the background's)."""
+    if patch.size == 0 or int(patch.max()) - int(patch.min()) < INK:
+        return True
+    level = _luminance(char)
+    if level is None:
+        return False
+    import numpy as np
+    background = int(np.bincount(patch.clip(0, 255).ravel()).argmax())
+    return abs(level - background) < 25 and float((abs(patch - background) > INK).mean()) < 0.12
+
+
+def _printed_over(chars: list[dict]) -> set[int]:
+    """Characters with other text drawn on top of them later (old text under a patch). The same
+    letter drawn twice, a hair apart, is how some programs make bold: that's not hiding."""
+    grid: dict[tuple, list[int]] = {}
+    covered = set()
+    for i, c in enumerate(chars):
+        w, h = c["x1"] - c["x0"], c["bottom"] - c["top"]
+        if w <= 0 or h <= 0:
+            continue
+        cells = {(int(x // 12), int(y // 12)) for x in (c["x0"], c["x1"]) for y in (c["top"], c["bottom"])}
+        for cell in cells:
+            for j in grid.get(cell, ())[-24:]:
+                o = chars[j]
+                across = min(c["x1"], o["x1"]) - max(c["x0"], o["x0"])
+                down = min(c["bottom"], o["bottom"]) - max(c["top"], o["top"])
+                if across > 0 and down > 0 and c["text"] != o["text"]:
+                    smaller = min(w * h, (o["x1"] - o["x0"]) * (o["bottom"] - o["top"]))
+                    if across * down > 0.45 * smaller:
+                        covered.add(j)
+        for cell in cells:
+            grid.setdefault(cell, []).append(i)
+    return covered if len(covered) >= 5 else set()
+
+
+def _words(page) -> list[dict]:
+    # How close two letters must be to count as one word, as a share of the font size:
+    # a fixed 3 points glues small words together, a fixed 1.5 splits large kerned
+    # titles ("Rechnungskor rektur"). Letters in a word sit within ~0.12 of the size,
+    # words ~0.25 or more apart.
+    return page.extract_words(extra_attrs=["size"], keep_blank_chars=False, use_text_flow=False,
+                              x_tolerance_ratio=0.15)
+
+
+def _only(page, ids: set[int]):
+    return page.filter(lambda o: o["object_type"] != "char" or id(o) in ids)
+
+
+def _pasted_notes(page, index: int) -> list[Box]:
+    """The text of free-text notes laid over the page."""
+    out = []
+    try:
+        annotations = page.annots or []
+    except Exception:              # damaged notes: the page itself still counts
+        return out
+    for a in annotations:
+        text = str(a.get("contents") or "")[:1000]
+        if "FreeText" in str((a.get("data") or {}).get("Subtype", "")):
+            pieces = [t.strip() for t in re.split(r"[\r\n]+|\s{2,}", text) if t.strip()]
+            out += [Box(t, 0, k * 20.0, 400, k * 20.0 + 12, index) for k, t in enumerate(pieces)]
+    return out
+
+
+def _visible_part(page, index: int, document, notes: dict):
+    """The page with only the text a person can see. What was left out goes into notes."""
+    crop = page.cropbox
+    wide, high = max(crop[2] - crop[0], 1), max(crop[3] - crop[1], 1)
+    tiny = TINY * max(1.0, max(wide, high) / 1700)            # a poster shrinks when it's looked at
+    outside, unseen, inside = set(), set(), []
+    for c in page.chars:
+        x, y = (c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2
+        if not (crop[0] - 1 <= x <= crop[2] + 1 and crop[1] - 1 <= y <= crop[3] + 1):
+            outside.add(id(c))
+        elif c["text"].strip():
+            inside.append(c)
+            if c.get("tag") in ("mode3", "mode7") or float(c.get("size") or 10) < tiny:
+                unseen.add(id(c))
+    pictures = _pictures(document, index, page)
+    if pictures is None:
+        notes["unchecked"] = True
+    else:
+        plain, noted, scale = pictures
+        unseen |= {id(c) for c in inside if id(c) not in unseen and _no_ink(_cut(plain, c, crop, scale), c)}
+    shown = [c for c in inside if id(c) not in unseen]
+    unseen |= {id(shown[j]) for j in _printed_over(shown)}
+    shown = [c for c in shown if id(c) not in unseen]
+    picture_area = sum(max(0, min(i["x1"], crop[2]) - max(i["x0"], crop[0])) *
+                       max(0, min(i["bottom"], crop[3]) - max(i["top"], crop[1])) for i in page.images)
+    scan = picture_area > 0.6 * wide * high
+    dropped = set(outside)
+    if len(shown) < MIN_PDF_TEXT <= len(inside) or (scan and len(shown) < len(inside) / 2):
+        # A scan with a text layer behind the picture (what most scanners make): that text is
+        # the only text there is. Read it, and say that it isn't what the eye sees.
+        notes.setdefault("layer", set()).add("picture" if scan else "blank")
+    else:
+        dropped |= unseen
+        if pictures is not None and noted is not plain:
+            under = set()
+            for c in shown:
+                change = abs(_cut(noted, c, crop, scale) - _cut(plain, c, crop, scale))
+                if change.size and float((change > INK).mean()) > 0.2:
+                    under.add(id(c))
+            if under:
+                notes.setdefault("covered", []).extend(_merge_words(_words(_only(page, under)), index))
+    notes.setdefault("pasted", []).extend(_pasted_notes(page, index))
+    if not dropped:
+        return page
+    words = _words(_only(page, dropped))
+    if words:
+        notes.setdefault("hidden", []).extend(_merge_words(words, index))
+    return page.filter(lambda o: o["object_type"] != "char" or id(o) not in dropped)
+
+
+def boxes_from_pdf(data: bytes, ocr: bool = True, notes: dict | None = None) -> tuple[list[Box], str]:
+    """(the text a person sees, how it was read). notes collects what was left out: see _apply_notes."""
+    notes = {} if notes is None else notes
     try:
         import pdfplumber
     except ImportError as exc:  # pragma: no cover - dependency is declared
         raise FileProblem("PDF support isn't installed on this server (pdfplumber).") from exc
-    boxes, scanned = [], []
+    boxes, scanned, characters, document = [], [], 0, None
     try:
         with pdfplumber.open(io.BytesIO(data)) as pdf:
             if len(pdf.pages) > MAX_PAGES:
                 raise FileProblem(f"This PDF has {len(pdf.pages)} pages. Upload one invoice per file "
                                   f"(at most {MAX_PAGES} pages).")
+            try:
+                import pypdfium2          # pdfplumber's own drawing library
+                document = pypdfium2.PdfDocument(data)
+            except Exception:
+                document = None           # each page is then marked "unchecked"
             for i, page in enumerate(pdf.pages):
-                # How close two letters must be to count as one word, as a share of the font size:
-                # a fixed 3 points glues small words together, a fixed 1.5 splits large kerned
-                # titles ("Rechnungskor rektur"). Letters in a word sit within ~0.12 of the size,
-                # words ~0.25 or more apart.
-                words = page.extract_words(extra_attrs=["size"], keep_blank_chars=False, use_text_flow=False,
-                                           x_tolerance_ratio=0.15)
+                _page_layout(page)
+                characters += len(page.chars)
+                if characters > MAX_PDF_CHARS:
+                    raise FileProblem("This file has far more text than an invoice. Upload one invoice per file.")
+                words = _words(_visible_part(page, i, document, notes)) if page.chars else []
                 if sum(len(w["text"]) for w in words) < MIN_PDF_TEXT:
                     scanned.append(i)
                     if ocr and ocr_available():
@@ -1258,12 +1581,108 @@ def boxes_from_pdf(data: bytes, ocr: bool = True) -> tuple[list[Box], str]:
         raise
     except Exception as exc:
         raise FileProblem("This PDF could not be read. It may be damaged or password-protected.") from exc
+    finally:
+        if document is not None:
+            document.close()
     if scanned and not boxes:
         if not ocr_available():
             raise FileProblem("This PDF is a scan (a picture of the page, with no text in it). Reading scans "
                               "needs OCR (Tesseract) on the server, or AI reading switched on in Settings.")
         return boxes, "OCR (scanned PDF)"
     return boxes, "OCR (scanned PDF)" if scanned else "PDF text"
+
+
+def _value_like(text: str) -> bool:
+    """Does this text carry a value that matters: an amount, an account, a labelled number?"""
+    if len(text) > MAX_VALUE_TEXT or account_value(text) or re.search(r"\d[.,]\d{2}(?!\d)", text):
+        return True
+    return bool(re.search(r"\d", text)) and any(
+        (hit := match_label(text, kind)) is not None and hit[0] >= 2 for kind in ("id", "amount", "bank_account"))
+
+
+def _conflict(ex: Extraction, message: str) -> None:
+    """Warn, and get the invoice flagged: totals_issue returns this text, so detection holds it."""
+    ex.warnings.insert(0, message)
+    ex.totals["embedded_conflict"] = " ".join(filter(None, [ex.totals.get("embedded_conflict"), message]))
+
+
+def _quiet_fields(boxes: list[Box], company: str | None) -> Extraction:
+    try:
+        return find_fields(boxes, company) if boxes and len(boxes) <= MAX_BOXES else Extraction()
+    except (ValueError, IndexError, KeyError):
+        return Extraction()
+
+
+def _other_values(boxes: list[Box], ex: Extraction, company: str | None, sure: float = 0.6) -> list[str]:
+    """Labelled values in these boxes that differ from what was read, in words."""
+    found, out = _quiet_fields(boxes, company), []
+    for f, label in (("amount", "total"), ("bank_account", "bank account"), ("id", "invoice number")):
+        theirs, mine = found.fields.get(f), ex.fields.get(f)
+        if theirs is None or found.confidence.get(f, 0) < sure:
+            continue
+        if f == "amount":
+            known = [mine, *(ex.totals.get("printed_totals") or ())]
+            if not any(v is not None and abs(float(theirs) - float(v)) < 0.005 for v in known):
+                out.append(f"{label} {float(theirs):,.2f}")
+        elif mine is None or _squash(str(theirs)) != _squash(str(mine)):
+            out.append(f"{label} {theirs}")
+    return out
+
+
+def _apply_notes(ex: Extraction, notes: dict, boxes: list[Box], company: str | None) -> None:
+    """Say what the file holds besides what a person sees, and flag it when it matters.
+
+    hidden: text or cells that don't show; covered: page text under a note or stamp;
+    pasted: text of notes laid over the page; layer: pages whose text sits behind a picture;
+    disguised: Excel cells whose format shows something other than their number."""
+    confirm = "Confirm the invoice with the vendor before paying."
+    seen = _squash(" ".join(b.text for b in boxes))
+    hidden = [b for b in notes.get("hidden", ()) if _squash(b.text) not in seen]
+    other = _other_values(hidden, ex, company, 0.5)
+    if other or any(_value_like(b.text) for b in hidden):
+        what = "This Excel file has hidden cells" if ex.method.startswith("Excel") else "This PDF contains hidden text"
+        if other:
+            _conflict(ex, f"{what} giving a different {' and '.join(other)}. {confirm}")
+        elif ex.method.startswith("Excel"):        # working columns are often hidden: worth a word, not a hold
+            ex.warnings.append(f"{what} with figures that can't be seen on the page. They were ignored.")
+        else:                                      # none of 160 real invoices tested has this
+            _conflict(ex, f"{what} with figures that can't be seen on the page. They were ignored. {confirm}")
+    pages = {b.page for b in boxes}
+    if len(pages) > 1:
+        numbers = {}
+        for p in sorted(pages):
+            one = _quiet_fields([b for b in boxes if b.page == p], company)
+            if one.confidence.get("id", 0) >= 0.9 and one.confidence.get("amount", 0) >= 0.9:
+                numbers.setdefault(_squash(str(one.fields["id"])), str(one.fields["id"]))
+        if len(numbers) > 1:
+            _conflict(ex, f"This PDF seems to hold several invoices ({', '.join(numbers.values())}), so the values "
+                          "read may belong to different ones. Upload them one per file.")
+    pasted = _other_values(notes.get("pasted", []), ex, company)
+    if pasted or any(sum(ch.isdigit() for ch in b.text) >= 4 for b in notes.get("covered", ())):
+        _conflict(ex, "A note or stamp is laid over this PDF's own text"
+                      + (f", showing {' and '.join(pasted)}" if pasted else "")
+                      + f", so what you see may not be what the invoice says underneath. {confirm}")
+    if notes.get("layer"):
+        ex.warnings.append("This is a picture with a text layer behind it, and the text layer was read. "
+                           "Check every value against the picture." if notes["layer"] == {"picture"} else
+                           "The text in this PDF doesn't show on the page. Check every value against what you see.")
+        for f in ex.confidence:
+            ex.confidence[f] = round(min(ex.confidence[f], 0.8), 2)
+    if notes.get("unchecked"):
+        ex.warnings.append("This PDF's page couldn't be drawn, so hidden text couldn't be ruled out. "
+                           "Check the values against the page.")
+    for box, shown in notes.get("disguised", ()):
+        if ex.fields.get("amount") == round(abs(float(box.raw)), 2):
+            _conflict(ex, f"The total in this Excel file is {float(box.raw):,.2f}, but its cell is formatted to show "
+                          f"{shown}. {confirm}")
+        else:
+            ex.warnings.append(f"A cell holding {box.text} is formatted to show {shown}. Check the figures.")
+    for title, visible, cells in notes.get("sheets", ()):
+        found = _quiet_fields(cells, company)
+        if found.fields.get("amount") and found.confidence.get("id", 0) >= 0.6:
+            ex.warnings.append(f"Another {'' if visible else 'hidden '}sheet, \"{str(title)[:40]}\", looks like an invoice "
+                               f"too ({found.fields['id']}, {found.fields['amount']:,.2f}). It was not read: upload it "
+                               "in its own file if it is one.")
 
 
 def ocr_available() -> bool:
@@ -1328,10 +1747,11 @@ def read_document(filename: str, data: bytes, company: str | None = None, embedd
             raise FileProblem("This XML file isn't an e-invoice this app can read (UBL, PEPPOL, XRechnung, "
                               "ZUGFeRD, Factur-X or FatturaPA).")
         return from_einvoice(parsed, company)
+    notes: dict = {}
     if kind == "xlsx":
-        boxes, method = boxes_from_xlsx(data), "Excel layout"
+        boxes, method = boxes_from_xlsx(data, notes), "Excel layout"
     elif kind == "pdf":
-        boxes, method = boxes_from_pdf(data)
+        boxes, method = boxes_from_pdf(data, notes=notes)
     elif kind == "image":
         boxes, method = boxes_from_image(data), "OCR (image)"
     else:
@@ -1363,7 +1783,8 @@ def read_document(filename: str, data: bytes, company: str | None = None, embedd
     if kind == "pdf" and embedded:
         parsed = einvoice.from_pdf(data)
         if parsed:
-            return compare_with_page(from_einvoice(parsed, company), ex, boxes)
+            ex = compare_with_page(from_einvoice(parsed, company), ex, boxes, parsed.get("payer_account"))
+    _apply_notes(ex, notes, boxes, company)
     return ex
 
 
@@ -1415,6 +1836,9 @@ def from_einvoice(data: dict, company: str | None = None) -> Extraction:
     if data.get("batch"):
         ex.warnings.append(f"This file holds {data['batch']} invoices; only the first was read. "
                            "Upload them one per file.")
+    if data.get("disagree"):
+        _conflict(ex, "This PDF carries more than one set of e-invoice data, and they disagree: "
+                      + "; ".join(data["disagree"]) + ". Confirm the invoice with the vendor before paying.")
     if data.get("reference"):
         ex.fields["reference"] = str(data["reference"])[:60]
     if ex.kind == "credit":
@@ -1435,43 +1859,105 @@ def _amount_spellings(value: float) -> set[str]:
             f"{grouped.replace(',', chr(39))}.{cents}"}
 
 
-def compare_with_page(data_ex: Extraction, page: Extraction, boxes: list | None = None) -> Extraction:
+def _dates_printed(text: str) -> set:
+    """Every date on the page, in every way it could be read."""
+    out = set()
+    for m in list(_DATE_IN_TEXT.finditer(text[:200_000]))[:200]:
+        raw = m.group(0)
+        for order in ("MDY", "DMY"):
+            try:
+                out.add(parse_date(re.sub(r"\s+", " ", _english_months(raw)).strip(), order))
+            except ValueError:
+                pass
+        out.add(as_date(None, raw)[0])
+    return out - {None}
+
+
+def _printed(value: str, boxes: list) -> bool:
+    """Is this number or account on the page, whole? "118" is not on a page that says RE-2026-118,
+    and 19,000.00 is not on one that says 119,000.00."""
+    letters = re.sub(r"[^A-Za-z0-9]", "", value)[:64]
+    if not letters:
+        return True
+    whole = re.compile(r"(?<![A-Za-z0-9])(?<![A-Za-z0-9][-/._])" + r"[\W_]{0,3}".join(letters) + r"(?![A-Za-z0-9])", re.I)
+    return any(whole.search(str(b.text)[:2000]) for b in boxes)
+
+
+def _amount_printed(values: list, boxes: list) -> bool:
+    spellings = "|".join(re.escape(sp) for v in values for sp in _amount_spellings(v))
+    whole = re.compile(r"(?<![\d.,])(?:" + spellings + r")(?!\d|[.,]\d)")
+    return any(whole.search(t) for b in boxes
+               for t in (str(b.text)[:2000], re.sub(r"(?<=\d)\s(?=\d{3})|(?<=[.,])\s(?=\d)", "", str(b.text)[:2000])))
+
+
+def _name_printed(name: str, squashed: str) -> bool:
+    """Is this company name on the page, give or take its legal form, spacing or a missing word?"""
+    words = [w for w in re.sub(r"[^a-z0-9 ]+", " ", norm(name)).split() if len(w) > 2 and w not in _LEGAL]
+    return not words or sum(w in squashed for w in words) * 2 >= len(words)
+
+
+_CREDIT_WORDS = re.compile(r"(?i)credit|gutschrift|storno|korrektur|avoir|cr[eé]dit|abono|rectificativa|refund|erstattung")
+
+
+def compare_with_page(data_ex: Extraction, page: Extraction, boxes: list | None = None,
+                      payer: str | None = None) -> Extraction:
     """Check the e-invoice data against what a person sees on the page.
 
-    They should be the same invoice. If the page clearly shows a different total or number
-    (read with high confidence, not a doubtful reading), one of the two has been changed
+    They should be the same invoice. If the page clearly shows a different total, number, bank
+    account, vendor, date, currency or kind of document, one of the two has been changed
     after the invoice was made: the classic way to slip a different amount or bank account
-    past someone who only looks at the page. That becomes a warning and a flag."""
+    past someone who only looks at the page. That becomes a warning and a flag.
+
+    If the data's value is printed anywhere on the page, the page agrees and the reader merely
+    picked another figure. A changed page doesn't show the real value at all.
+
+    payer: the customer's own account, when the invoice is collected by direct debit."""
     conflicts = []
-    shown = {"amount": "total", "id": "invoice number", "bank_account": "bank account"}
     text = " ".join(str(b.text) for b in boxes or ())
-    squashed = re.sub(r"\s+", "", text).upper()
-    for f, label in shown.items():
+    plain = _squash(text)
+
+    def differs(label: str, theirs, mine) -> None:
+        conflicts.append(f"the page shows {label} {theirs}, but the e-invoice data in the file says {mine}")
+
+    # A bank account needs less certainty than the rest: an IBAN is unmistakable wherever it stands.
+    shown = {"amount": ("total", 0.9), "id": ("invoice number", 0.9), "bank_account": ("bank account", 0.6),
+             "date": ("date", 0.9), "vendor": ("vendor", 0.6)}
+    for f, (label, sure) in shown.items():
         mine, theirs = data_ex.fields.get(f), page.fields.get(f)
-        if mine is None or theirs is None or page.confidence.get(f, 0) < 0.9:
+        if mine is None or theirs is None or page.confidence.get(f, 0) < sure:
             continue
-        # If the data's value is printed anywhere on the page, the page agrees and the reader
-        # merely picked another figure. A changed page doesn't show the real value at all.
         if f == "amount":
             values = [mine, mine - data_ex.totals.get("paid", 0)]
-            if any(sp in squashed for v in values for sp in _amount_spellings(v)):
-                continue
-        elif re.sub(r"\s+", "", str(mine)).upper() in squashed:
-            continue
-        if f == "amount":
-            due = data_ex.fields["amount"] - data_ex.totals.get("paid", 0)
-            same = any(abs(float(theirs) - v) < 0.005 for v in (mine, due))
-            show = lambda v: f"{float(v):,.2f}"   # noqa: E731
-        else:
-            same = _squash(str(mine)) == _squash(str(theirs))
-            show = str
-        if not same:
-            conflicts.append(f"the page shows {label} {show(theirs)}, but the e-invoice data in the file says {show(mine)}")
+            if not (_amount_printed(values, boxes or ())
+                    or any(abs(float(theirs) - v) < 0.005 for v in values)):
+                differs(label, f"{float(theirs):,.2f}", f"{float(mine):,.2f}")
+        elif f == "date":
+            if str(theirs) != str(mine) and str(mine) not in _dates_printed(text):
+                differs(label, theirs, mine)
+        elif f == "vendor":
+            if similar(str(theirs), str(mine)) < 0.6 and not _name_printed(str(mine), plain):
+                differs(label, theirs, mine)
+        elif _squash(str(mine)) != _squash(str(theirs)) and not _printed(str(mine), boxes or ()):
+            differs(label, theirs, mine)
+    currency = str(data_ex.currency or "").upper()
+    printed = {c for b in boxes or () if (c := currency_of(str(b.text)))}
+    if currency in _CURRENCY_CODES and printed and currency not in printed:
+        differs("amounts in", " and ".join(sorted(printed)), currency)
+    if data_ex.kind == "credit" and page.kind != "credit" and page.fields.get("amount") is not None \
+            and not _CREDIT_WORDS.search(text):
+        differs("an", "invoice", "it is a credit note")
+    elif data_ex.kind != "credit" and page.kind == "credit":
+        differs("a", "credit note", "it is an invoice")
     if conflicts:
-        message = ("This PDF contradicts itself: " + "; ".join(conflicts) + ". One of them has been changed. "
-                   "Confirm the invoice with the vendor before paying.")
-        data_ex.warnings.insert(0, message)
-        data_ex.totals["embedded_conflict"] = message
+        _conflict(data_ex, "This PDF contradicts itself: " + "; ".join(conflicts) + ". One of them has been changed. "
+                           "Confirm the invoice with the vendor before paying.")
+    if not data_ex.fields.get("bank_account") and page.fields.get("bank_account") \
+            and _squash(str(page.fields["bank_account"])) != _squash(str(payer or "")):
+        # The detector can only notice a changed account if it is told about it.
+        data_ex.fields["bank_account"] = page.fields["bank_account"]
+        data_ex.confidence["bank_account"] = min(page.confidence.get("bank_account", 0.6), 0.8)
+        data_ex.source["bank_account"] = page.source.get("bank_account", "")
+        data_ex.warnings.append("The e-invoice data gives no bank account; the one printed on the page was read.")
     data_ex.pages = page.pages
     return data_ex
 

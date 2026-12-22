@@ -310,5 +310,22 @@ class SingleSignOnTests(AccountsTestCase):
             self.acc.sso_start("google")
 
 
+    def test_a_company_can_allow_only_its_own_email_domains(self):
+        self.assertEqual(self.app.get_org(self.a)["sso_domains"], [])     # default: any domain, as before
+        self.assertEqual(self.admin.set_sso_domains(self.a, " Acme.example, @acme.co.uk "), ["acme.co.uk", "acme.example"])
+        where, token = self.go("alice@acme.example")
+        self.assertIsNotNone(token)
+        self.app.create_user(self.a, "dave@gmail.example", None, "auditor")
+        where, token = self.go("dave@gmail.example")
+        self.assertIsNone(token)
+        self.assertIn("can't sign in to this company", self.acc.notice(where.split("notice=")[1]))
+        self.assertIn("login_refused", str(self.app.list_audit(self.a)))
+        self.assertIsNotNone(self.go("carol@globex.example")[1])            # other companies are unaffected
+        with self.assertRaises(ValueError):
+            self.admin.set_sso_domains(self.a, "not a domain")
+        self.admin.set_sso_domains(self.a, "")
+        self.assertIsNotNone(self.go("dave@gmail.example")[1])
+
+
 if __name__ == "__main__":
     unittest.main()

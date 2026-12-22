@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: local-owner-password
       POSTGRES_DB: invoices
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"   # this computer only: the password above is not a secret
     volumes:
       - invoice-db:/var/lib/postgresql/data
 

@@ -376,6 +376,38 @@ class IsolationTests(unittest.TestCase):
         with self.assertRaisesRegex(FileProblem, "took longer than 1 seconds"):
             run_isolated("slow_target:hang", timeout=1)
 
+    def test_readers_wait_for_a_slot_but_only_within_the_request_deadline(self):
+        """Audit LOW-4: twenty uploads at once started twenty readers, and each one's limit
+        started only when it did, so a request could take many times the limit."""
+        import threading
+        import time
+        from unittest import mock
+
+        from invoice_detector import isolation
+        with mock.patch.object(isolation, "_slots", threading.BoundedSemaphore(1)):
+            isolation._slots.acquire()          # another upload holds the only slot
+            try:
+                start = time.monotonic()
+                with self.assertRaisesRegex(FileProblem, "busy"):
+                    run_isolated("slow_target:hang", deadline=isolation.deadline_after(1))
+                self.assertLess(time.monotonic() - start, 5)
+            finally:
+                isolation._slots.release()
+            # A request whose time is already used up doesn't start a reader at all.
+            with self.assertRaisesRegex(FileProblem, "took longer than"):
+                run_isolated("slow_target:hang", deadline=time.monotonic() - 1)
+            self.assertTrue(isolation._slots.acquire(blocking=False))   # every slot was given back
+            isolation._slots.release()
+
+    def test_the_number_of_readers_is_configurable(self):
+        from unittest import mock
+
+        from invoice_detector import isolation
+        with mock.patch.dict(os.environ, {"ISOLATION_MAX_PROCESSES": "3"}):
+            self.assertEqual(isolation._max_processes(), 3)
+        with mock.patch.dict(os.environ, {"ISOLATION_MAX_PROCESSES": "lots"}):
+            self.assertEqual(isolation._max_processes(), max(1, os.cpu_count() or 2))
+
     @unittest.skipUnless(os.name == "posix" and os.uname().sysname == "Linux", "memory limits are Linux-only")
     def test_a_memory_hog_is_stopped(self):
         with self.assertRaisesRegex(FileProblem, "too much memory"):

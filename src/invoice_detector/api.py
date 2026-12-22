@@ -9,6 +9,8 @@ import binascii
 import logging
 import os
 import re
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 from urllib.parse import quote
 from datetime import date as Date
@@ -19,11 +21,11 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import Settings
 from .db import Conflict, Database, FlagsChanged
-from .detection import (DEFAULT_CONFIG, RULE_WEIGHT, Anomaly, credit_links, detect, learned_weights,
+from .detection import (DEFAULT_CONFIG, RULE_WEIGHT, Anomaly, credit_links, detect, incomplete_checks, learned_weights, ml_available,
                         review_queue)
 from .controls import ControlError, check_approver, check_reviewer, needs_second_approval
 from .decisions import fix_steps, payment_decision, reopened_by, suggested_action
@@ -35,8 +37,9 @@ from .doc_samples import sample_docs, sample_zip
 from .intake import DocumentIntake, IntakeError
 from .accounts import AccountError, Accounts
 from .mailer import from_settings as mailer_from_settings
-from .isolation import run_isolated
+from .isolation import CompanyGate, TooManyFiles, deadline_after, run_isolated
 from .security import RateLimitError, TokenSigner, password_problem
+from .textnorm import clean_text
 
 MAX_BULK = 1000
 MAX_BODY = 16 * 1024 * 1024   # an upload is at most 10 MB, about 13.4 MB once base64-encoded
@@ -107,6 +110,15 @@ class InvoiceIn(StrictModel):
     kind: Literal["invoice", "credit"] = "invoice"   # "credit" for a credit note; the amount stays positive
     reference: str | None = Field(default=None, max_length=64, pattern=ID_PATTERN.pattern)  # the invoice a credit applies to
 
+    @field_validator("vendor")
+    @classmethod
+    def _plain_vendor(cls, value: str) -> str:
+        """Stored the way it reads: NFKC, no zero-width or other invisible characters."""
+        value = clean_text(value)
+        if not value:
+            raise ValueError("vendor is empty once invisible characters are removed")
+        return value
+
 
 class UserIn(StrictModel):
     username: str = Field(pattern=r"^[A-Za-z0-9_.@+-]{3,64}$")
@@ -174,6 +186,8 @@ class FileIn(StrictModel):
 class MappedFileIn(FileIn):
     mapping: dict[str, str | None]
     date_order: Literal["MDY", "DMY"] = "MDY"
+    # "point": 1,234.50; "comma": 1.234,50. Leave out to work it out from the amount column.
+    decimal_style: Literal["point", "comma"] | None = None
 
 
 class ImportIn(MappedFileIn):
@@ -233,6 +247,17 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                                "database could not keep companies apart. Use the limited app role "
                                "(invoice_app); DATABASE_ADMIN_URL is only for the command line.")
     db.check_keys()  # refuse to start with encryption keys that don't match the data
+    if not db.bank_index_current():
+        if db.is_postgres:   # the app role can't change invoices; the owner connection must
+            logging.getLogger("invoice_detector").warning(
+                "Stored bank-account indexes are from an older version, so a reformatted account can "
+                "look new. Run `python -m invoice_detector.cli migrate` with DATABASE_ADMIN_URL set.")
+        else:
+            db.reindex_bank_accounts()
+    if not ml_available():
+        logging.getLogger("invoice_detector").error(
+            "scikit-learn could not be loaded, so the machine-learning check will NOT run. Every other check "
+            "still does. Reinstall it (pip install scikit-learn); each detection run says so until then.")
     signer = TokenSigner(settings.secret_key)
     accounts = accounts or Accounts(db, signer, settings, mailer_from_settings(settings))
     intake = intake or DocumentIntake(db, signer, settings, isolate=settings.isolate_documents)
@@ -309,8 +334,21 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return result
 
     # Heavy or paid work, capped per company so one account can't monopolise the server.
-    extract_limiter = db.limiter("extract", max_attempts=300, window=600, lockout=600)   # documents per 10 minutes
+    extract_limiter = db.limiter("extract", max_attempts=300, window=600, lockout=600)   # files read per 10 minutes
     explain_limiter = db.limiter("explain", max_attempts=30, window=3600, lockout=3600)  # AI summaries per hour
+    export_limiter = db.limiter("export", max_attempts=30, window=600, lockout=600)      # annotated workbooks per 10 min
+
+    detect_limiter = db.limiter("detect", max_attempts=120, window=600, lockout=300)     # detection runs per 10 min
+    gate = CompanyGate()   # and how many files one company may have in progress at once
+
+    @contextmanager
+    def reading(org: str, deadline: float):
+        try:
+            with gate.enter(org, deadline):
+                yield
+        except TooManyFiles:
+            raise HTTPException(429, "Too many files are being read at once. Wait for them to finish, "
+                                     "then try again.", headers={"Retry-After": "10"}) from None
 
     def spend(limiter, org: str, what: str) -> None:
         try:
@@ -334,27 +372,39 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         cfg = replace(DEFAULT_CONFIG, approval_threshold=org["approval_threshold"])
         invoices = db.detection_inputs(user["org"])
         found = detect(invoices, cfg)
-        db.save_flags(user["org"], found)
+        db.save_flags(user["org"], found, checked=[i.id for i in invoices])
         flagged = len({a.invoice_id for a in found})
+        # A check that couldn't run must never look like a check that found nothing.
+        not_run = incomplete_checks(found, cfg)
+        names = {"ml_outlier": "machine-learning check (scikit-learn could not be loaded)"}
+        note = "; NOT RUN: " + ", ".join(names.get(c, c) for c in not_run) if not_run else ""
         db.audit(user["org"], user["sub"], "detection_run",
-                 f"{len(invoices)} invoices, {flagged} flagged")
+                 f"{len(invoices)} invoices, {flagged} flagged{note}")
         return {"invoices_checked": len(invoices), "invoices_flagged": flagged,
-                "anomalies": len(found)}
+                "anomalies": len(found), "checks_not_run": not_run}
 
-    def read_upload(body: FileIn):
+    def deadline_of(request: Request) -> float:
+        """Reading uploads gets one time budget per request, counted from its arrival."""
+        return deadline_after(start=getattr(request.state, "started", None))
+
+    def read_upload(body: FileIn, user: dict, request: Request):
         try:
             data = base64.b64decode(body.content_base64, validate=True)
         except (binascii.Error, ValueError):
             raise HTTPException(422, "The file could not be read. Try uploading it again.") from None
+        spend(extract_limiter, user["org"], "reading files")
         try:
             if settings.isolate_documents:   # parse the upload in a throwaway, time-limited process
-                return run_isolated("invoice_detector.importer:read_table", body.filename, data, body.sheet)
+                with reading(user["org"], deadline_of(request)):
+                    return run_isolated("invoice_detector.importer:read_table", body.filename, data, body.sheet,
+                                        deadline=deadline_of(request))
             return read_table(body.filename, data, body.sheet)
         except FileProblem as exc:
             raise HTTPException(422, str(exc)) from None
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
+        request.state.started = time.monotonic()
         if settings.force_https and request.url.scheme == "http" and not request.url.path.startswith("/health"):
             # Behind a proxy that ends TLS, uvicorn --proxy-headers sets the scheme from
             # X-Forwarded-Proto, so only real plain-HTTP requests are redirected.
@@ -438,7 +488,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
 
     # ---------------- session ----------------
     @app.get("/health")
-    def health() -> dict:
+    async def health() -> dict:   # async: answers even when every request thread is busy
         """Liveness: the process is up (for load balancers)."""
         return {"status": "ok"}
 
@@ -635,6 +685,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                            inv.bank_account, user["sub"], inv.kind, inv.reference)
         except Conflict:
             raise HTTPException(409, "Invoice id already exists") from None
+        db.audit(user["org"], user["sub"], "invoice_added",
+                 f"{inv.id}: {inv.kind}, {inv.vendor[:80]}, {inv.amount:.2f}")
         return {"id": inv.id}
 
     def queue_items(org: str, ids=None) -> dict[str, dict]:
@@ -645,37 +697,70 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             inv = details.get(item["invoice_id"], {})
             item.update(vendor=inv.get("vendor"), amount=inv.get("amount"), date=inv.get("invoice_date"),
                         kind=inv.get("kind", "invoice"), reference=inv.get("reference"))
-        return {i["invoice_id"]: i for i in items}
+        found = {i["invoice_id"]: i for i in items}
+        for inv_id in db.unchecked_invoices(org):
+            if inv_id in found:
+                if found[inv_id]["decision"] == "pay":
+                    found[inv_id]["decision"] = "review"
+            elif ids is None or inv_id in ids:
+                found[inv_id] = {"invoice_id": inv_id, "risk": 0, "rules": [], "status": "open", "decision": "review",
+                                 "details": ["Not checked yet."], "unchecked": True,
+                                 "fixes": ["Run detection in the app before paying this invoice."]}
+        return found
+
+    def decisions_for(org: str, queue: list[dict]) -> dict[str, str]:
+        """{invoice id: payment decision} for every invoice that isn't simply ready to pay.
+        No flags means "pay" only if a detection run has looked at the invoice."""
+        decisions = {i["invoice_id"]: i["decision"] for i in queue}
+        for inv_id in db.unchecked_invoices(org):
+            if decisions.get(inv_id, "pay") == "pay":
+                decisions[inv_id] = "review"
+        return decisions
 
     @app.post("/export/annotated")
-    def export_annotated(body: MappedFileIn, user: dict = Depends(current_user)) -> Response:
+    def export_annotated(body: MappedFileIn, request: Request, user: dict = Depends(current_user)) -> Response:
         """Your own workbook back, with each row's risk, review status and reasons added in new
         columns, risky rows highlighted, and a ranked 'Flagged invoices' sheet. Invoices are
         matched by invoice number; import the file first so they have been checked."""
-        table = read_upload(body)
+        spend(export_limiter, user["org"], "annotated workbooks")
+        table = read_upload(body, user, request)
         try:
-            result = convert(table, {f: body.mapping.get(f) for f in FIELDS}, body.date_order)
+            result = convert(table, {f: body.mapping.get(f) for f in FIELDS}, body.date_order, body.decimal_style)
         except FileProblem as exc:
             raise HTTPException(422, str(exc)) from None
         org = user["org"]
         stored = db.get_invoices(org, list(result.lines))
         lines = {i: line for i, line in result.lines.items() if i in stored}
         queue = queue_items(org, set(lines))
+        args = (body.filename, base64.b64decode(body.content_base64), table, lines, result.errors, queue,
+                db.get_org(org)["name"])
         try:
-            data, name, media = annotate(body.filename, base64.b64decode(body.content_base64), table, lines,
-                                         result.errors, queue, db.get_org(org)["name"])
+            # Writing the workbook back opens all of it, so it runs where reading does: in a
+            # throwaway, time-limited process, inside this request's time budget.
+            if settings.isolate_documents:
+                with reading(org, deadline_of(request)):
+                    data, name, media = run_isolated("invoice_detector.excel_out:annotate", *args,
+                                                     deadline=deadline_of(request))
+            else:
+                data, name, media = annotate(*args)
+        except FileProblem as exc:
+            raise HTTPException(422, str(exc)) from None
+        except HTTPException:
+            raise
         except Exception:
             raise HTTPException(422, "This workbook could not be rewritten. Try saving it as .xlsx "
                                      "or .csv and uploading it again.") from None
         db.audit(org, user["sub"], "workbook_exported",
-                 f"{body.filename[:80]}: {len(queue)} flagged of {len(lines)} matched")
+                 f"{body.filename[:80]}: {sum(not i.get('unchecked') for i in queue.values())} flagged of "
+                 f"{len(lines)} matched")
         return attachment(data, name, media)
 
     @app.get("/export/review.xlsx")
     def export_review(include_dismissed: bool = True, user: dict = Depends(current_user)) -> Response:
         """The review queue as a formatted Excel workbook."""
         org = user["org"]
-        items = sorted(queue_items(org).values(), key=lambda i: (-i["risk"], i["invoice_id"]))
+        items = sorted((i for i in queue_items(org).values() if not i.get("unchecked")),
+                       key=lambda i: (-i["risk"], i["invoice_id"]))
         if not include_dismissed:
             items = [i for i in items if i["status"] != "dismissed"]
         counts = {s: sum(i["status"] == s for i in items) for s in ("open", "confirmed", "dismissed")}
@@ -717,15 +802,15 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             rows = db.list_invoices(user["org"], sort, limit)
         except ValueError:
             raise HTTPException(422, "Invalid sort column") from None
-        decisions = {i["invoice_id"]: i["decision"] for i in full_queue(user["org"])}
+        decisions = decisions_for(user["org"], full_queue(user["org"]))
         for row in rows:
             row["decision"] = decisions.get(row["id"], "pay")
         return rows
 
     @app.post("/import/preview")
-    def import_preview(body: FileIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
+    def import_preview(body: FileIn, request: Request, user: dict = Depends(require("admin", "accountant"))) -> dict:
         """Read an uploaded Excel or CSV file and suggest which column is which."""
-        result = preview(read_upload(body))
+        result = preview(read_upload(body, user, request))
         # A single invoice form (not a list) has no invoice-number or amount column and few
         # rows: point the person to document reading instead of a confusing column match.
         missing = [f for f in ("id", "amount", "vendor") if not result["mapping"].get(f)]
@@ -740,7 +825,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(exc.status, exc.message) from None
 
     @app.post("/documents/extract")
-    def documents_extract(body: DocumentIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
+    def documents_extract(body: DocumentIn, request: Request,
+                          user: dict = Depends(require("admin", "accountant"))) -> dict:
         """Read one invoice document (PDF, Excel invoice form, or a scan/photo) and return a
         draft for a person to check. Nothing is saved."""
         try:
@@ -748,7 +834,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         except (binascii.Error, ValueError):
             raise HTTPException(422, "The file could not be read. Try uploading it again.") from None
         spend(extract_limiter, user["org"], "reading documents")
-        return intake_call(lambda: intake.extract(user, body.filename, data))
+        with reading(user["org"], deadline_of(request)):
+            return intake_call(lambda: intake.extract(user, body.filename, data, deadline_of(request)))
 
     @app.post("/documents/import")
     def documents_import(body: DocumentsImportIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
@@ -762,13 +849,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return db.document_stats(user["org"])
 
     @app.post("/import")
-    def import_file(body: ImportIn, user: dict = Depends(require("admin", "accountant"))) -> dict:
+    def import_file(body: ImportIn, request: Request, user: dict = Depends(require("admin", "accountant"))) -> dict:
         """Import an uploaded file using the confirmed column mapping, then (by default)
         run detection so the review queue is up to date."""
-        table = read_upload(body)
+        table = read_upload(body, user, request)
         mapping = {f: body.mapping.get(f) for f in FIELDS}
         try:
-            result = convert(table, mapping, body.date_order)
+            result = convert(table, mapping, body.date_order, body.decimal_style)
         except FileProblem as exc:
             raise HTTPException(422, str(exc)) from None
         existing = db.add_invoices(user["org"], result.invoices, user["sub"])
@@ -787,7 +874,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 "credit_notes": sum(1 for inv in result.invoices
                                     if inv["kind"] == "credit" and inv["id"] not in stored),
                 "error_count": len(result.errors), "errors": result.errors[:200],
-                "detection": detection}
+                "warnings": result.warnings, "detection": detection}
 
     @app.get("/invoices/{inv_id:path}/bank")
     def bank_account(inv_id: str, user: dict = Depends(require("admin"))) -> dict:
@@ -801,6 +888,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     # ---------------- detection and review ----------------
     @app.post("/detect")
     def run_detection(user: dict = Depends(require("admin", "accountant"))) -> dict:
+        spend(detect_limiter, user["org"], "detection runs")
         return run_detection_for(user)
 
     @app.get("/anomalies")
@@ -887,7 +975,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             if item["status"] == "open":
                 for rule in set(item["rules"]):
                     open_rules[rule] = open_rules.get(rule, 0) + 1
-        decisions = {i["invoice_id"]: i["decision"] for i in queue}
+        decisions = decisions_for(org, queue)
         money = {d: 0.0 for d in ("pay", "review", "hold", "do_not_pay")}
         counts = dict.fromkeys(money, 0)
         credits = {"count": 0, "amount": 0.0, "to_apply": 0.0}
@@ -910,6 +998,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 "flagged": len(queue), **by_status, "credit_notes": credits,
                 "paid": {"count": paid["count"], "amount": round(paid["amount"], 2)},
                 "awaiting_approval": sum(bool(i.get("awaiting_approval")) for i in queue),
+                "not_checked": len(db.unchecked_invoices(org)),
                 "decisions": counts, "amounts": {k: round(v, 2) for k, v in money.items()},
                 "high_risk_open": sum(i["status"] == "open" and i["risk"] >= 70 for i in queue),
                 "open_by_rule": dict(sorted(open_rules.items(), key=lambda kv: -kv[1])),
@@ -968,21 +1057,27 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         seen: dict[str, set] = {}
         for a in db.list_anomalies(org, None):
             seen.setdefault(a["invoice_id"], set()).add(a["rule"])
-        decisions = {i["invoice_id"]: i["decision"] for i in full_queue(org)}
+        reviewed = db.review_states(org)   # likewise for a review changed meanwhile
+        decisions = decisions_for(org, full_queue(org))
         known = {i["id"] for i in db.all_invoices(org)}
         missing = [i for i in body.invoice_ids if i not in known]
         if missing:
             raise HTTPException(404, f"Not on file: {', '.join(missing[:5])}")
         blocked = [i for i in body.invoice_ids if decisions.get(i, "pay") != "pay"]
         if blocked:
+            waiting = db.unchecked_invoices(org)
+            if all(i in waiting for i in blocked):
+                raise HTTPException(409, "Not checked yet, so not ready to pay. Run detection first: "
+                                    + ", ".join(blocked[:10]))
             raise HTTPException(409, "Not ready to pay (review, hold or do not pay): " + ", ".join(blocked[:10]))
         wanted = list(dict.fromkeys(body.invoice_ids))
         try:
             marked = db.mark_paid(org, wanted, user["sub"], body.reference,
-                                  expected_flags={i: frozenset(seen.get(i, ())) for i in wanted})
+                                  expected_flags={i: frozenset(seen.get(i, ())) for i in wanted},
+                                  expected_reviews={i: reviewed.get(i) for i in wanted})
         except FlagsChanged as exc:
-            raise HTTPException(409, "Detection found something new on " + ", ".join(exc.invoice_ids[:10])
-                                + " while you were marking it. Review it again; nothing was marked.") from None
+            raise HTTPException(409, "Detection or a reviewer changed " + ", ".join(exc.invoice_ids[:10])
+                                + " while you were marking it. Look at it again; nothing was marked.") from None
         if marked:
             db.audit(org, user["sub"], "invoices_paid",
                      f"{len(marked)} marked paid" + (f" ({body.reference.strip()[:60]})" if body.reference else ""))
